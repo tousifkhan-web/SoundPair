@@ -43,23 +43,19 @@ namespace SoundPair
     /// </summary>
     public partial class MainWindow : Window
     {
-        // --- Core Audio Capture & Output Pipeline ---
-        private WasapiRecorder? capture;                                      // Native WASAPI process loopback capture
-        private BufferedWaveProvider? buffer1, buffer2, buffer3;              // Independent FIFO audio ring buffers per slot
-        private SampleChannel? sampleChannel1, sampleChannel2, sampleChannel3;// Per-slot floating point gain / volume processors
-        private WasapiPlayer? out1, out2, out3;                               // Low-latency WASAPI render clients per output device
+        // --- Core Audio Engine & Crash-Recovery Journal ---
+        private readonly EndpointVolumeJournal _journal;
+        private readonly AudioEngineService _audioEngine;
+        private bool isStreaming => _audioEngine.IsStreaming;
 
         private readonly List<MMDevice> _cachedDevices = new();               // Cached CoreAudio device enumeration
         private DispatcherTimer? _delayDebounceTimer;                         // Debounce timer for slider latency adjustments
-        private MMDevice? defaultRenderDevice;                                // Original default Windows audio endpoint
 
         // Hardware volume synchronization states (bi-directional sync between app sliders & OS master volume)
         private MMDevice? boundDevice1, boundDevice2, boundDevice3;
         private bool _isSyncingVolume1, _isSyncingVolume2, _isSyncingVolume3;
         private long _lastUserVol1ChangeTime, _lastUserVol2ChangeTime, _lastUserVol3ChangeTime;
 
-        // Streaming state flags
-        private bool isStreaming = false;
         private bool isInitialLoad = true;
 
         // Delay offsets (in milliseconds)
@@ -70,37 +66,9 @@ namespace SoundPair
 
         private const int WM_DEVICECHANGE = 0x0219;                           // Win32 device change notification message
 
-        private float cachedSysVol = 1.0f;                                    // Cached master system volume level
-        private string? activeId1, activeId2, activeId3;                      // Active MMDevice endpoint GUIDs
-        // Stall detection states: Set to true when an output endpoint fails or device is unplugged
-        private volatile bool _slot1Stalled = false;
-        private volatile bool _slot2Stalled = false;
-        private volatile bool _slot3Stalled = false;
-
-        // Dynamic buffer capacity limits (in bytes) to prevent infinite memory queuing and latency drift
-        private volatile int _maxBacklogBytes1 = int.MaxValue;
-        private volatile int _maxBacklogBytes2 = int.MaxValue;
-        private volatile int _maxBacklogBytes3 = int.MaxValue;
-
-        // Device transport classification (Wireless/Bluetooth vs Wired)
-        private bool _isSlot1Wireless = false;
-        private bool _isSlot2Wireless = false;
-        private bool _isSlot3Wireless = false;
-
-        // PC Speaker silence state preservation for local room echo cancellation
-        private bool _originalSpeakerMuteState = false;
         private bool _isSyncingSpeakerMute = false;
         private string? originalDefaultDeviceId = null;
         private bool didChangeDefaultDevice = false;
-
-        // Dual-Pairing (Multipoint) Call Pause & Resume States:
-        // When a user receives a phone call on a dual-paired headset, they click Pause on that slot.
-        // Pausing immediately cuts audio transmission to WASAPI and flushes the buffer, completely
-        // halting Bluetooth packet transmission and preventing ARQ retry storms. This guarantees
-        // 100% of the PC's Bluetooth radio airtime remains dedicated to the other active headset.
-        private volatile bool _isSlot1UserPaused = false;
-        private volatile bool _isSlot2UserPaused = false;
-        private volatile bool _isSlot3UserPaused = false;
 
         // UI Brushes for the Pause / Resume slot buttons
         private static readonly IBrush PausedButtonBg = new SolidColorBrush(Color.FromRgb(180, 83, 9)); // Amber / Warning
@@ -110,14 +78,9 @@ namespace SoundPair
 
         private TrayIcon? _trayIcon;
         private DispatcherTimer? debounceTimer;
-        private static readonly byte[] SilenceBuffer = new byte[1048576]; // 1MB pre-allocated zero buffer for fast zero-drift padding
-
-        // Synchronization lock for real-time audio buffer operations across UI & Audio threads
-        private readonly object _bufferLock = new object();
 
         // Persistent Device Profiles
-        private string profilesFilePath = string.Empty;
-        private Dictionary<string, int> deviceProfiles = new(StringComparer.OrdinalIgnoreCase);
+        private readonly DeviceProfileService _profileService;
 
         // Auto Video Sync (Milestone 2: Media Player & Browser Sync)
         private readonly MediaPlayerSyncService _mediaPlayerSyncService = new();
@@ -125,13 +88,11 @@ namespace SoundPair
         private DispatcherTimer? _mediaPlayerWatcherTimer;
 
         // Visual Calibration Studio
+        private readonly CalibrationSession _calSession = new();
         private bool isVisualCalibrating = false;
-        private int _calActiveSlot = 0; // 0 = Global, 1 = Slot 1, 2 = Slot 2, 3 = Slot 3
-        private WasapiPlayer? _calPlayer;
-        private CalibrationClickProvider? _calClickProvider;
-        private readonly List<(WasapiPlayer player, CalibrationClickProvider provider, int slotIndex, bool isWireless)> _globalCalOutputs = new();
-        private readonly SemaphoreSlim _calAudioLock = new(1, 1);
-        private CancellationTokenSource? _calAudioCts;
+        private int _calActiveSlot { get => _calSession.ActiveSlot; set => _calSession.ActiveSlot = value; }
+        private List<double> _recordedRawTaps => _calSession.RecordedRawTaps;
+        private int _nudgeOffsetMs { get => _calSession.NudgeOffsetMs; set => _calSession.NudgeOffsetMs = value; }
         private readonly Stopwatch _dropStopwatch = new Stopwatch();
         private DispatcherTimer? _autoDropTimer;
         private bool _isDropping = false;
@@ -142,8 +103,6 @@ namespace SoundPair
         private bool _awaitingTap = false;
         private bool _spacebarDown = false; // tracks physical key-hold to suppress auto-repeat
         private long _impactTimestamp = 0;
-        private readonly List<double> _recordedRawTaps = new List<double>();
-        private int _nudgeOffsetMs = 0;
         private const double DropDurationMs = 850.0;
         private const double StartY = 30.0;
         private const double TargetY = 114.0;
@@ -168,6 +127,11 @@ namespace SoundPair
         private static readonly IBrush TabActiveBg = new SolidColorBrush(Color.FromRgb(36, 52, 71));
         private static readonly IBrush TabIdleBg = new SolidColorBrush(Color.FromRgb(46, 46, 46));
         private static readonly IBrush TabIdleFg = new SolidColorBrush(Color.FromRgb(170, 170, 170));
+        private static readonly IBrush StopActiveBrush = new SolidColorBrush(Color.FromRgb(210, 60, 80));
+        private static readonly IBrush StopIdleBrush = new SolidColorBrush(Color.FromRgb(51, 51, 51));
+        private static readonly IBrush SyncIdleBrush = new SolidColorBrush(Color.FromRgb(160, 174, 192));
+        private static readonly IBrush SavedBtnBgBrush = new SolidColorBrush(Color.FromRgb(30, 58, 43));
+        private static readonly IBrush SavedBtnFgBrush = new SolidColorBrush(Color.FromRgb(112, 255, 160));
 
         // Win32 Subclassing
         private delegate IntPtr SubclassProc(IntPtr hWnd, uint uMsg, IntPtr wParam, IntPtr lParam, UIntPtr uIdSubclass, UIntPtr dwRefData);
@@ -199,6 +163,9 @@ namespace SoundPair
 
             if (Design.IsDesignMode)
             {
+                _journal = new EndpointVolumeJournal();
+                _audioEngine = new AudioEngineService(_journal);
+                _profileService = new DeviceProfileService();
                 // In visual designer / preview mode, supply mock device data without calling hardware COM/audio APIs
                 comboDevice1.Items.Add("[0] Headphones (OnePlus Nord Buds 4 Pro)");
                 comboDevice2.Items.Add("-- Disabled / Blank --");
@@ -212,25 +179,13 @@ namespace SoundPair
             InitializeTrayIcon();
 
             string exeDir = Path.GetDirectoryName(Environment.ProcessPath) ?? AppContext.BaseDirectory;
-            profilesFilePath = Path.Combine(exeDir, "device_profiles.json");
+            _journal = new EndpointVolumeJournal(exeDir);
+            _audioEngine = new AudioEngineService(_journal);
+            _audioEngine.SystemVolumeChanged += () => Dispatcher.UIThread.Post(ApplySystemAndAppVolumes);
+            _audioEngine.SystemMuteObserved += OnSystemMuteObserved;
+            _audioEngine.SlotRecoveryNeeded += (_) => HandleDeviceChangeWhileStreaming();
 
-            // Migrate legacy profile from %AppData%\SoundPair if no local file exists next to the exe yet
-            try
-            {
-                if (!File.Exists(profilesFilePath))
-                {
-                    string legacyPath = Path.Combine(
-                        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-                        "SoundPair",
-                        "device_profiles.json");
-                    if (File.Exists(legacyPath))
-                    {
-                        File.Copy(legacyPath, profilesFilePath, overwrite: false);
-                    }
-                }
-            }
-            catch { }
-            LoadDeviceProfiles();
+            _profileService = new DeviceProfileService(exeDir);
 
             comboDevice1.SelectionChanged += ComboDevice1_SelectionChanged;
             comboDevice2.SelectionChanged += ComboDevice2_SelectionChanged;
@@ -240,6 +195,7 @@ namespace SoundPair
             // KeyUp and fallback OnKeyDown/OnKeyUp are handled via overrides below.
             AddHandler(InputElement.KeyDownEvent, Window_PreviewKeyDown, RoutingStrategies.Tunnel);
 
+            _journal.RecoverIfDirty(SetSystemDefaultAudioDevice);
             SwitchToInternalSpeakersOnStartup();
             LoadAudioDevices();
 
@@ -253,7 +209,7 @@ namespace SoundPair
                         lblPlayerSyncStatus.Text = status;
                         lblPlayerSyncStatus.Foreground = status.StartsWith("🟢")
                             ? Brushes.LightGreen
-                            : new SolidColorBrush(Color.FromRgb(160, 174, 192));
+                            : SyncIdleBrush;
                     }
                 });
             };
@@ -414,127 +370,11 @@ namespace SoundPair
 
         #region Device Profiles (Memory)
 
-        private void LoadDeviceProfiles()
-        {
-            try
-            {
-                if (File.Exists(profilesFilePath))
-                {
-                    string json = File.ReadAllText(profilesFilePath);
-                    var dict = JsonSerializer.Deserialize<Dictionary<string, int>>(json);
-                    if (dict != null)
-                    {
-                        deviceProfiles = new Dictionary<string, int>(dict, StringComparer.OrdinalIgnoreCase);
-                    }
-                }
-            }
-            catch { }
-        }
-
-        private void SaveDeviceProfile(string deviceName, int latencyMs)
-        {
-            try
-            {
-                string pureName = GetPureDeviceName(deviceName) ?? deviceName;
-                deviceProfiles[pureName] = latencyMs;
-                deviceProfiles[deviceName] = latencyMs;
-                SaveDeviceProfilesFile();
-            }
-            catch { }
-        }
-
-        private void SaveDeviceDelay(string deviceName, int delayMs)
-        {
-            try
-            {
-                string pureName = GetPureDeviceName(deviceName) ?? deviceName;
-                deviceProfiles[$"delay_{pureName}"] = delayMs;
-                deviceProfiles[$"delay_{deviceName}"] = delayMs;
-                SaveDeviceProfilesFile();
-            }
-            catch { }
-        }
-
-        private int? GetSavedDeviceDelay(string? rawDeviceName)
-        {
-            if (string.IsNullOrEmpty(rawDeviceName) || rawDeviceName.StartsWith("--")) return null;
-            string pure = GetPureDeviceName(rawDeviceName) ?? rawDeviceName;
-
-            if (deviceProfiles.TryGetValue($"delay_{pure}", out int d1)) return d1;
-            if (deviceProfiles.TryGetValue($"delay_{rawDeviceName}", out int d2)) return d2;
-
-            foreach (var kvp in deviceProfiles)
-            {
-                if (kvp.Key.StartsWith("delay_", StringComparison.OrdinalIgnoreCase))
-                {
-                    string keyName = kvp.Key.Substring(6);
-                    if (keyName.Length >= 6 && pure.Length >= 6 &&
-                        (pure.Contains(keyName, StringComparison.OrdinalIgnoreCase) ||
-                         keyName.Contains(pure, StringComparison.OrdinalIgnoreCase)))
-                    {
-                        return kvp.Value;
-                    }
-                }
-            }
-            return null;
-        }
-
-        private void ClearDeviceProfile(string deviceName)
-        {
-            try
-            {
-                string pure = GetPureDeviceName(deviceName) ?? deviceName;
-                deviceProfiles.Remove(pure);
-                deviceProfiles.Remove(deviceName);
-                deviceProfiles.Remove($"delay_{pure}");
-                deviceProfiles.Remove($"delay_{deviceName}");
-
-                var toRemove = deviceProfiles.Keys.Where(k =>
-                    k.Equals(pure, StringComparison.OrdinalIgnoreCase) ||
-                    k.Equals(deviceName, StringComparison.OrdinalIgnoreCase) ||
-                    k.Equals($"delay_{pure}", StringComparison.OrdinalIgnoreCase) ||
-                    k.Equals($"delay_{deviceName}", StringComparison.OrdinalIgnoreCase) ||
-                    (k.Length >= 6 && pure.Length >= 6 && (pure.Contains(k, StringComparison.OrdinalIgnoreCase) || k.Contains(pure, StringComparison.OrdinalIgnoreCase)))).ToList();
-
-                foreach (var key in toRemove)
-                {
-                    deviceProfiles.Remove(key);
-                }
-
-                SaveDeviceProfilesFile();
-            }
-            catch { }
-        }
-
-        private void SaveDeviceProfilesFile()
-        {
-            try
-            {
-                string json = JsonSerializer.Serialize(deviceProfiles, new JsonSerializerOptions { WriteIndented = true });
-                File.WriteAllText(profilesFilePath, json);
-            }
-            catch { }
-        }
-
-        private int? GetSavedProfileLatency(string? rawDeviceName)
-        {
-            if (string.IsNullOrEmpty(rawDeviceName) || rawDeviceName.StartsWith("--")) return null;
-            string pure = GetPureDeviceName(rawDeviceName) ?? rawDeviceName;
-
-            if (deviceProfiles.TryGetValue(pure, out int lat1)) return lat1;
-            if (deviceProfiles.TryGetValue(rawDeviceName, out int lat2)) return lat2;
-
-            foreach (var kvp in deviceProfiles)
-            {
-                if (kvp.Key.Length >= 6 && pure.Length >= 6 &&
-                    (pure.Contains(kvp.Key, StringComparison.OrdinalIgnoreCase) ||
-                     kvp.Key.Contains(pure, StringComparison.OrdinalIgnoreCase)))
-                {
-                    return kvp.Value;
-                }
-            }
-            return null;
-        }
+        private void SaveDeviceProfile(string deviceName, int latencyMs) => _profileService.SaveDeviceProfile(deviceName, latencyMs);
+        private void SaveDeviceDelay(string deviceName, int delayMs) => _profileService.SaveDeviceDelay(deviceName, delayMs);
+        private int? GetSavedDeviceDelay(string? rawDeviceName) => _profileService.GetSavedDeviceDelay(rawDeviceName);
+        private void ClearDeviceProfile(string deviceName) => _profileService.ClearDeviceProfile(deviceName);
+        private int? GetSavedProfileLatency(string? rawDeviceName) => _profileService.GetSavedProfileLatency(rawDeviceName);
 
         private void TryAutoLoadProfilesForActiveDevices(bool forceEvenIfStreaming = false)
         {
@@ -641,7 +481,7 @@ namespace SoundPair
                 string name = dev.FriendlyName;
 
                 if (IsVbCable(dev)) continue;
-                if (IsWirelessDevice(dev)) continue;
+                if (AudioEngineService.IsWirelessDevice(dev)) continue;
 
                 // Priority 1: Built-in laptop speakers
                 if (name.Contains("Speaker", StringComparison.OrdinalIgnoreCase) ||
@@ -677,21 +517,38 @@ namespace SoundPair
                     originalDefaultDeviceId = defaultDev.ID;
                 }
 
-                var speakerDev = FindInternalSpeakersDevice(endpoints);
-                if (speakerDev != null)
+                var endpointList = new List<MMDevice>(endpoints.Count);
+                for (int i = 0; i < endpoints.Count; i++)
                 {
-                    if (defaultDev != null && string.Equals(defaultDev.ID, speakerDev.ID, StringComparison.OrdinalIgnoreCase))
+                    endpointList.Add(endpoints[i]);
+                }
+
+                try
+                {
+                    var speakerDev = FindInternalSpeakersDevice(endpointList);
+                    if (speakerDev != null)
                     {
-                        didChangeDefaultDevice = false;
-                        Debug.WriteLine($"[Default Device] Already set to internal speakers: {speakerDev.FriendlyName}");
-                    }
-                    else
-                    {
-                        if (SetSystemDefaultAudioDevice(speakerDev.ID))
+                        if (defaultDev != null && string.Equals(defaultDev.ID, speakerDev.ID, StringComparison.OrdinalIgnoreCase))
                         {
-                            didChangeDefaultDevice = true;
-                            Debug.WriteLine($"[Default Device] Auto-selected internal speakers: {speakerDev.FriendlyName} (will restore on close)");
+                            didChangeDefaultDevice = false;
+                            Debug.WriteLine($"[Default Device] Already set to internal speakers: {speakerDev.FriendlyName}");
                         }
+                        else
+                        {
+                            if (SetSystemDefaultAudioDevice(speakerDev.ID))
+                            {
+                                didChangeDefaultDevice = true;
+                                _journal.RecordDefaultDeviceChange(originalDefaultDeviceId, true);
+                                Debug.WriteLine($"[Default Device] Auto-selected internal speakers: {speakerDev.FriendlyName} (will restore on close)");
+                            }
+                        }
+                    }
+                }
+                finally
+                {
+                    foreach (var d in endpointList)
+                    {
+                        try { d.Dispose(); } catch { }
                     }
                 }
             }
@@ -711,15 +568,17 @@ namespace SoundPair
                     didChangeDefaultDevice = false;
                     Debug.WriteLine($"[Default Device] Restored original system playback device: {originalDefaultDeviceId}");
                 }
+                _journal.ClearAll();
             }
             catch { }
         }
 
         public static bool SetSystemDefaultAudioDevice(string deviceId)
         {
+            IPolicyConfig? policyConfig = null;
             try
             {
-                var policyConfig = (IPolicyConfig)new PolicyConfigClient();
+                policyConfig = (IPolicyConfig)new PolicyConfigClient();
                 policyConfig.SetDefaultEndpoint(deviceId, Role.Multimedia);
                 policyConfig.SetDefaultEndpoint(deviceId, Role.Console);
                 policyConfig.SetDefaultEndpoint(deviceId, Role.Communications);
@@ -729,312 +588,39 @@ namespace SoundPair
             {
                 return false;
             }
+            finally
+            {
+                if (policyConfig != null)
+                {
+                    try { Marshal.ReleaseComObject(policyConfig); } catch { }
+                }
+            }
         }
 
         #endregion
 
-        /// <summary>
-        /// Base pre-fill silence padding in milliseconds.
-        /// <summary>
-        /// Wireless (Bluetooth) headsets require ~200ms baseline padding (matching the 150ms WASAPI hardware
-        /// buffer + 50ms jitter cushion) to absorb RF TDD packet bursts and prevent starvation glitches,
-        /// while wired endpoints run reliably with ~70ms padding.
-        /// </summary>
-        private static int GetBasePaddingMs(bool isWireless) => isWireless ? 200 : 70;
-
-        /// <summary>
-        /// Initializes and starts a dedicated audio rendering pipeline for a given slot.
-        /// 
-        /// Pipeline Steps:
-        /// 1. Tears down any existing stream in this slot (KillStreamSlot).
-        /// 2. Allocates a new BufferedWaveProvider with DiscardOnBufferOverflow=true to avoid unbounded queuing.
-        /// 3. Injects calibrated silence padding (GetBasePaddingMs + delayMs) to ensure sub-millisecond sync with other outputs.
-        /// 4. Wraps in SampleChannel for floating-point master/app volume scaling.
-        /// 5. Automatically resamples via WdlResamplingSampleProvider if the device's native rate differs from 48 kHz.
-        /// 6. Configures WASAPI render client with 150ms hardware buffer for Bluetooth (absorbs packet retries) or 50ms for wired.
-        /// 7. Requests Windows Multimedia Class Scheduler Service (MMCSS) high-priority audio thread.
-        /// </summary>
-        private void StartSlotPlayback(int slotIndex, MMDevice dev)
+        private (int delayMs, float volFactor, bool isHardwareBound) GetSlotConfig(int slotIndex) => slotIndex switch
         {
-            if (capture == null || !isStreaming) return;
+            1 => (delay1Ms, (float)(sliderVol1.Value / 100.0), boundDevice1 != null),
+            2 => (delay2Ms, (float)(sliderVol2.Value / 100.0), boundDevice2 != null),
+            3 => (delay3Ms, (float)(sliderVol3.Value / 100.0), boundDevice3 != null),
+            _ => (0, 1.0f, false)
+        };
 
-            try
-            {
-                KillStreamSlot(slotIndex);
-
-                // 1. Allocate isolated ring buffer with overflow protection
-                var newBuf = new BufferedWaveProvider(capture.WaveFormat)
-                {
-                    DiscardOnBufferOverflow = true
-                };
-
-                int delayMs = slotIndex switch
-                {
-                    1 => delay1Ms,
-                    2 => delay2Ms,
-                    3 => delay3Ms,
-                    _ => 0
-                };
-
-                bool isWireless = IsWirelessDevice(dev);
-                switch (slotIndex)
-                {
-                    case 1: _isSlot1Wireless = isWireless; break;
-                    case 2: _isSlot2Wireless = isWireless; break;
-                    case 3: _isSlot3Wireless = isWireless; break;
-                }
-
-                // 2. Pre-fill exact calibrated silence padding for ZERO DRIFT sync
-                int basePadding = GetBasePaddingMs(isWireless);
-                int targetPaddingMs = basePadding + Math.Max(0, delayMs);
-                int prefillBytes = (int)((long)targetPaddingMs * capture.WaveFormat.AverageBytesPerSecond / 1000);
-                prefillBytes -= (prefillBytes % capture.WaveFormat.BlockAlign);
-                if (prefillBytes > 0)
-                {
-                    int toAdd = Math.Min(prefillBytes, SilenceBuffer.Length);
-                    newBuf.AddSamples(SilenceBuffer, 0, toAdd);
-                }
-
-                // 3. Floating point volume and software gain stage
-                var sampleChannel = new SampleChannel(newBuf, true);
-                double volVal = slotIndex switch
-                {
-                    1 => sliderVol1.Value,
-                    2 => sliderVol2.Value,
-                    3 => sliderVol3.Value,
-                    _ => 100
-                };
-                float volFactor = (float)(volVal / 100.0);
-                bool isHardwareBound = slotIndex switch
-                {
-                    1 => boundDevice1 != null,
-                    2 => boundDevice2 != null,
-                    3 => boundDevice3 != null,
-                    _ => false
-                };
-                sampleChannel.Volume = cachedSysVol * (isHardwareBound ? 1.0f : volFactor);
-
-                // 4. Sample rate conversion (e.g. 48kHz -> 44.1kHz or 96kHz if headset requires it)
-                ISampleProvider prov = sampleChannel;
-                int targetRate = GetDeviceMixFormat(dev).SampleRate;
-                if (prov.WaveFormat.SampleRate != targetRate)
-                {
-                    prov = new WdlResamplingSampleProvider(prov, targetRate);
-                }
-
-                // 5. WASAPI player initialization with RF-safe latency buffer
-                // Wireless devices benefit from 150ms WASAPI buffer to absorb packet retries without glitching
-                int latency = isWireless ? 150 : 50;
-                var player = new WasapiPlayerBuilder()
-                    .WithDevice(dev)
-                    .WithLatency(latency)
-                    .WithMmcssThreadPriority(isWireless ? "Audio" : "Pro Audio")
-                    .Build();
-
-                player.Init(prov);
-
-                lock (_bufferLock)
-                {
-                    switch (slotIndex)
-                    {
-                        case 1:
-                            buffer1 = newBuf;
-                            sampleChannel1 = sampleChannel;
-                            out1 = player;
-                            activeId1 = dev.ID;
-                            _slot1Stalled = false;
-                            _isSlot1UserPaused = false;
-                            player.PlaybackStopped += (s, e) => { _slot1Stalled = true; };
-                            break;
-                        case 2:
-                            buffer2 = newBuf;
-                            sampleChannel2 = sampleChannel;
-                            out2 = player;
-                            activeId2 = dev.ID;
-                            _slot2Stalled = false;
-                            _isSlot2UserPaused = false;
-                            player.PlaybackStopped += (s, e) => { _slot2Stalled = true; };
-                            break;
-                        case 3:
-                            buffer3 = newBuf;
-                            sampleChannel3 = sampleChannel;
-                            out3 = player;
-                            activeId3 = dev.ID;
-                            _slot3Stalled = false;
-                            _isSlot3UserPaused = false;
-                            player.PlaybackStopped += (s, e) => { _slot3Stalled = true; };
-                            break;
-                    }
-                }
-
-                UpdateMaxBacklogLimits();
-                UpdateSlotPauseButtonUI(slotIndex, false);
-                player.Play();
-                AppLogger.Log($"[Slot {slotIndex}] Started playback on '{dev.FriendlyName}' (Wireless={isWireless}, TargetRate={targetRate}Hz, Latency={latency}ms, Delay={delayMs}ms)");
-            }
-            catch (Exception ex)
-            {
-                AppLogger.LogError($"StartSlotPlayback Slot {slotIndex}", ex);
-                Debug.WriteLine($"[StartSlotPlayback Error Slot {slotIndex}] {ex.Message}");
-            }
-        }
-
-        private void KillStreamSlot(int slotIndex)
-        {
-            WasapiPlayer? oldPlayer = null;
-            lock (_bufferLock)
-            {
-                switch (slotIndex)
-                {
-                    case 1:
-                        _slot1Stalled = true;
-                        oldPlayer = out1;
-                        out1 = null;
-                        buffer1 = null;
-                        sampleChannel1 = null;
-                        activeId1 = null;
-                        break;
-                    case 2:
-                        _slot2Stalled = true;
-                        oldPlayer = out2;
-                        out2 = null;
-                        buffer2 = null;
-                        sampleChannel2 = null;
-                        activeId2 = null;
-                        break;
-                    case 3:
-                        _slot3Stalled = true;
-                        oldPlayer = out3;
-                        out3 = null;
-                        buffer3 = null;
-                        sampleChannel3 = null;
-                        activeId3 = null;
-                        break;
-                }
-            }
-
-            // Stop & dispose outside _bufferLock so we never hold the audio lock during thread join / COM teardown
-            if (oldPlayer != null)
-            {
-                try { oldPlayer.Stop(); } catch { }
-                try { oldPlayer.Dispose(); } catch { }
-            }
-        }
-
-        /// <summary>
-        /// Recalculates maximum buffer capacity thresholds for each slot.
-        /// 
-        /// Why this is vital:
-        /// When one Bluetooth headset moves far away or experiences 2.4GHz RF interference,
-        /// Windows Bluetooth driver slows down its consumption rate.
-        /// If we allowed buffers to grow indefinitely:
-        /// 1. RAM usage would balloon.
-        /// 2. Audio on the struggling headset would drift further and further behind.
-        /// 3. The struggling device would starve the other headset of radio bandwidth.
-        /// 
-        /// By setting a hard ceiling at [Target Sync Padding + 800ms], we allow generous
-        /// burst absorption for normal jitter, but if a headset falls further behind,
-        /// packets are dropped ONLY for that struggling headset, leaving the other headsets completely unaffected!
-        /// </summary>
-        private void UpdateMaxBacklogLimits()
-        {
-            if (capture == null) return;
-            int bps = capture.WaveFormat.AverageBytesPerSecond;
-
-            // Generous 1500ms backlog ceiling to absorb Bluetooth retry bursts and dual-pairing handovers without packet drops
-            int extraMs = 1500;
-            int target1 = (int)((long)(GetBasePaddingMs(_isSlot1Wireless) + Math.Max(0, delay1Ms)) * bps / 1000);
-            _maxBacklogBytes1 = target1 + (int)((long)extraMs * bps / 1000);
-
-            int target2 = (int)((long)(GetBasePaddingMs(_isSlot2Wireless) + Math.Max(0, delay2Ms)) * bps / 1000);
-            _maxBacklogBytes2 = target2 + (int)((long)extraMs * bps / 1000);
-
-            int target3 = (int)((long)(GetBasePaddingMs(_isSlot3Wireless) + Math.Max(0, delay3Ms)) * bps / 1000);
-            _maxBacklogBytes3 = target3 + (int)((long)extraMs * bps / 1000);
-        }
-
-        /// <summary>
-        /// Handles system audio endpoint changes (e.g., Bluetooth reconnect, USB plug/unplug)
-        /// received via Windows WM_DEVICECHANGE messages while streaming is active.
-        /// </summary>
         private void HandleDeviceChangeWhileStreaming()
         {
-            if (!isStreaming) return;
-
-            try
-            {
-                using var enumerator = new MMDeviceEnumerator();
-                using var activeEndpoints = enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active);
-
-                var activeMap = new Dictionary<string, MMDevice>(StringComparer.OrdinalIgnoreCase);
-                for (int i = 0; i < activeEndpoints.Count; i++)
+            _audioEngine.HandleDeviceChangeWhileStreaming(
+                GetDeviceFromCombo(comboDevice1),
+                GetDeviceFromCombo(comboDevice2),
+                GetDeviceFromCombo(comboDevice3),
+                GetSlotConfig,
+                (slotIndex, aliveDev) =>
                 {
-                    var d = activeEndpoints[i];
-                    activeMap[d.ID] = d;
-                }
-
-                // Check Slot 1 (Never auto-reconnect if user explicitly paused it)
-                var dev1 = GetDeviceFromCombo(comboDevice1);
-                if (dev1 != null)
-                {
-                    if (!_isSlot1UserPaused && (out1 == null || _slot1Stalled))
-                    {
-                        if (activeMap.TryGetValue(dev1.ID, out var aliveDev))
-                        {
-                            Debug.WriteLine($"[Auto-Reconnect] Slot 1 ({dev1.FriendlyName}) restored!");
-                            StartSlotPlayback(1, aliveDev);
-                            BindDevice1(aliveDev);
-                        }
-                    }
-                    else if (activeId1 != null && !activeMap.ContainsKey(activeId1))
-                    {
-                        KillStreamSlot(1);
-                    }
-                }
-
-                // Check Slot 2 (Never auto-reconnect if user explicitly paused it)
-                var dev2 = GetDeviceFromCombo(comboDevice2);
-                if (dev2 != null)
-                {
-                    if (!_isSlot2UserPaused && (out2 == null || _slot2Stalled))
-                    {
-                        if (activeMap.TryGetValue(dev2.ID, out var aliveDev))
-                        {
-                            Debug.WriteLine($"[Auto-Reconnect] Slot 2 ({dev2.FriendlyName}) restored!");
-                            StartSlotPlayback(2, aliveDev);
-                            BindDevice2(aliveDev);
-                        }
-                    }
-                    else if (activeId2 != null && !activeMap.ContainsKey(activeId2))
-                    {
-                        KillStreamSlot(2);
-                    }
-                }
-
-                // Check Slot 3 (Never auto-reconnect if user explicitly paused it)
-                var dev3 = GetDeviceFromCombo(comboDevice3);
-                if (dev3 != null)
-                {
-                    if (!_isSlot3UserPaused && (out3 == null || _slot3Stalled))
-                    {
-                        if (activeMap.TryGetValue(dev3.ID, out var aliveDev))
-                        {
-                            Debug.WriteLine($"[Auto-Reconnect] Slot 3 ({dev3.FriendlyName}) restored!");
-                            StartSlotPlayback(3, aliveDev);
-                            BindDevice3(aliveDev);
-                        }
-                    }
-                    else if (activeId3 != null && !activeMap.ContainsKey(activeId3))
-                    {
-                        KillStreamSlot(3);
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                AppLogger.LogError("HandleDeviceChangeWhileStreaming", ex);
-                Debug.WriteLine($"[DeviceChange Handler Error] {ex.Message}");
-            }
+                    if (slotIndex == 1) BindDevice1(aliveDev);
+                    else if (slotIndex == 2) BindDevice2(aliveDev);
+                    else if (slotIndex == 3) BindDevice3(aliveDev);
+                    UpdateSlotPauseButtonUI(slotIndex, false);
+                });
         }
 
         // --- Hardware Device Binding Methods ---
@@ -1120,10 +706,7 @@ namespace SoundPair
                     _isSyncingVolume1 = true;
                     sliderVol1.Value = newVol;
                     lblVol1Val.Text = $"{(int)newVol}%";
-                    if (sampleChannel1 != null)
-                    {
-                        sampleChannel1.Volume = cachedSysVol * (boundDevice1 != null ? 1.0f : (float)data.MasterVolume);
-                    }
+                    ApplySystemAndAppVolumes();
                     _isSyncingVolume1 = false;
                 }
             });
@@ -1142,10 +725,7 @@ namespace SoundPair
                     _isSyncingVolume2 = true;
                     sliderVol2.Value = newVol;
                     lblVol2Val.Text = $"{(int)newVol}%";
-                    if (sampleChannel2 != null)
-                    {
-                        sampleChannel2.Volume = cachedSysVol * (boundDevice2 != null ? 1.0f : (float)data.MasterVolume);
-                    }
+                    ApplySystemAndAppVolumes();
                     _isSyncingVolume2 = false;
                 }
             });
@@ -1164,10 +744,7 @@ namespace SoundPair
                     _isSyncingVolume3 = true;
                     sliderVol3.Value = newVol;
                     lblVol3Val.Text = $"{(int)newVol}%";
-                    if (sampleChannel3 != null)
-                    {
-                        sampleChannel3.Volume = cachedSysVol * (boundDevice3 != null ? 1.0f : (float)data.MasterVolume);
-                    }
+                    ApplySystemAndAppVolumes();
                     _isSyncingVolume3 = false;
                 }
             });
@@ -1196,9 +773,9 @@ namespace SoundPair
         {
             try
             {
-                string? selectedName1 = GetPureDeviceName(comboDevice1.SelectedItem?.ToString());
-                string? selectedName2 = GetPureDeviceName(comboDevice2.SelectedItem?.ToString());
-                string? selectedName3 = GetPureDeviceName(comboDevice3.SelectedItem?.ToString());
+                string? selectedName1 = DeviceProfileService.GetPureDeviceName(comboDevice1.SelectedItem?.ToString());
+                string? selectedName2 = DeviceProfileService.GetPureDeviceName(comboDevice2.SelectedItem?.ToString());
+                string? selectedName3 = DeviceProfileService.GetPureDeviceName(comboDevice3.SelectedItem?.ToString());
 
                 comboDevice1.SelectionChanged -= ComboDevice1_SelectionChanged;
                 comboDevice2.SelectionChanged -= ComboDevice2_SelectionChanged;
@@ -1251,19 +828,6 @@ namespace SoundPair
             }
         }
 
-        private string? GetPureDeviceName(string? comboItemText)
-        {
-            if (string.IsNullOrEmpty(comboItemText) || comboItemText.StartsWith("--"))
-                return null;
-
-            int idx = comboItemText.IndexOf(']');
-            if (idx >= 0 && idx + 1 < comboItemText.Length)
-            {
-                return comboItemText.Substring(idx + 1).TrimStart();
-            }
-            return comboItemText.Trim();
-        }
-
         private void SelectDeviceByName(ComboBox cb, string? targetName, List<MMDevice> activeDevices, int defaultIdx)
         {
             if (targetName != null)
@@ -1284,170 +848,13 @@ namespace SoundPair
                 cb.SelectedIndex = 0;
         }
 
-        private static WaveFormat GetDeviceMixFormat(MMDevice dev)
-        {
-            using var client = dev.CreateAudioClient();
-            return client.MixFormat;
-        }
-
-        private bool IsWirelessDevice(MMDevice device)
-        {
-            try
-            {
-                var instanceId = device.Properties.Contains(PropertyKeys.PKEY_Device_InstanceId)
-                    ? device.Properties[PropertyKeys.PKEY_Device_InstanceId].Value?.ToString() ?? ""
-                    : "";
-                var controllerId = device.Properties.Contains(PropertyKeys.PKEY_Device_ControllerDeviceId)
-                    ? device.Properties[PropertyKeys.PKEY_Device_ControllerDeviceId].Value?.ToString() ?? ""
-                    : "";
-
-                if (instanceId.Contains("BTHENUM", StringComparison.OrdinalIgnoreCase) ||
-                    instanceId.Contains("BTHHFENUM", StringComparison.OrdinalIgnoreCase) ||
-                    controllerId.Contains("BTHENUM", StringComparison.OrdinalIgnoreCase) ||
-                    controllerId.Contains("BTHHFENUM", StringComparison.OrdinalIgnoreCase))
-                {
-                    return true;
-                }
-            }
-            catch { }
-
-            string name = device.FriendlyName;
-            return name.Contains("Bluetooth", StringComparison.OrdinalIgnoreCase) ||
-                   name.Contains("AirPods", StringComparison.OrdinalIgnoreCase) ||
-                   name.Contains("Buds", StringComparison.OrdinalIgnoreCase) ||
-                   name.Contains("WH-", StringComparison.OrdinalIgnoreCase) ||
-                   name.Contains("WF-", StringComparison.OrdinalIgnoreCase) ||
-                   name.Contains("QuietComfort", StringComparison.OrdinalIgnoreCase) ||
-                   name.Contains("Aeropex", StringComparison.OrdinalIgnoreCase) ||
-                   name.Contains("OpenRun", StringComparison.OrdinalIgnoreCase);
-        }
-
         private MMDevice? GetDeviceFromCombo(ComboBox cb)
         {
             if (cb.SelectedIndex <= 0 || (cb.SelectedIndex - 1) >= _cachedDevices.Count) return null;
             return _cachedDevices[cb.SelectedIndex - 1];
         }
 
-        private async Task ExecuteBluetoothHardwareHandshake(MMDevice? dev1, MMDevice? dev2, MMDevice? dev3)
-        {
-            var devicesToWake = new[] { dev1, dev2, dev3 }.Where(d => d != null && IsWirelessDevice(d)).DistinctBy(d => d!.ID).ToList();
-            if (devicesToWake.Count == 0) return;
-
-            var players = new List<WasapiPlayer>();
-
-            try
-            {
-                foreach (var dev in devicesToWake)
-                {
-                    if (dev == null) continue;
-                    try
-                    {
-                        var mixFormat = GetDeviceMixFormat(dev);
-                        var dummyProv = new BufferedWaveProvider(mixFormat) { DiscardOnBufferOverflow = true };
-
-                        int bytesNeeded = mixFormat.AverageBytesPerSecond;
-                        bytesNeeded -= bytesNeeded % mixFormat.BlockAlign;
-                        int bytesToWrite = Math.Min(bytesNeeded, SilenceBuffer.Length);
-                        dummyProv.AddSamples(SilenceBuffer, 0, bytesToWrite);
-
-                        var player = new WasapiPlayerBuilder().WithDevice(dev).Build();
-                        player.Init(dummyProv);
-                        player.Play();
-                        players.Add(player);
-                    }
-                    catch { }
-                }
-
-                if (players.Count > 0)
-                {
-                    await Task.Delay(1000);
-                }
-            }
-            finally
-            {
-                foreach (var p in players)
-                {
-                    try { p.Stop(); } catch { }
-                    try { p.Dispose(); } catch { }
-                }
-            }
-        }
-
         #region Visual Calibration Studio (Ball Drop & Spacebar)
-
-        internal class CalibrationClickProvider : ISampleProvider
-        {
-            private readonly WaveFormat _format;
-            private readonly float[] _clickSamples;
-            private int _position;
-            private int _delayRemaining;
-            private readonly int _sampleRate;
-            private readonly int _channels;
-            private readonly object _lock = new object();
-
-            public CalibrationClickProvider(int sampleRate, int channels = 2)
-            {
-                _sampleRate = sampleRate;
-                _channels = Math.Max(1, channels);
-                _format = WaveFormat.CreateIeeeFloatWaveFormat(sampleRate, _channels);
-                int length = (int)(sampleRate * 0.045);
-                _clickSamples = new float[length * _channels];
-                for (int i = 0; i < length; i++)
-                {
-                    double t = (double)i / sampleRate;
-                    double env = i < sampleRate * 0.002
-                        ? (double)i / (sampleRate * 0.002)
-                        : Math.Exp(-90.0 * (t - 0.002));
-                    double val = (Math.Sin(2 * Math.PI * 1200 * t) * 0.7 + Math.Sin(2 * Math.PI * 2400 * t) * 0.3) * env * 0.95;
-                    float sVal = (float)val;
-                    for (int ch = 0; ch < _channels; ch++)
-                    {
-                        _clickSamples[i * _channels + ch] = sVal;
-                    }
-                }
-                _position = _clickSamples.Length; // Silent initially
-                _delayRemaining = 0;
-            }
-
-            public WaveFormat WaveFormat => _format;
-
-            public void Trigger(int delayMs = 0)
-            {
-                lock (_lock)
-                {
-                    _delayRemaining = Math.Max(0, (int)((long)_sampleRate * delayMs / 1000) * _channels);
-                    _position = 0;
-                }
-            }
-
-            public int Read(Span<float> buffer)
-            {
-                buffer.Clear();
-                lock (_lock)
-                {
-                    int offset = 0;
-                    if (_delayRemaining > 0)
-                    {
-                        int delayChunk = Math.Min(buffer.Length, _delayRemaining);
-                        _delayRemaining -= delayChunk;
-                        offset = delayChunk;
-                    }
-
-                    if (offset < buffer.Length && _position < _clickSamples.Length)
-                    {
-                        int toCopy = Math.Min(buffer.Length - offset, _clickSamples.Length - _position);
-                        _clickSamples.AsSpan(_position, toCopy).CopyTo(buffer.Slice(offset));
-                        _position += toCopy;
-                    }
-                }
-                return buffer.Length;
-            }
-
-            public int Read(float[] buffer, int offset, int count)
-            {
-                return Read(buffer.AsSpan(offset, count));
-            }
-        }
 
         // Master Global Calibration side panel trigger
         private void BtnGlobalCalibrate_Click(object? sender, RoutedEventArgs e) => SafeRun("BtnGlobalCalibrate_Click", () => OpenSidePanelForSlot(0));
@@ -1467,63 +874,26 @@ namespace SoundPair
         {
             if (!isStreaming) return;
 
-            bool isCurrentlyPaused = slotIndex switch
+            if (_audioEngine.IsSlotUserPaused(slotIndex))
             {
-                1 => _isSlot1UserPaused,
-                2 => _isSlot2UserPaused,
-                3 => _isSlot3UserPaused,
-                _ => false
-            };
-
-            if (isCurrentlyPaused)
-            {
-                // Resume slot with zero-drift calibrated alignment
                 ResumeSlotWithCalibratedSync(slotIndex);
             }
             else
             {
-                // Pause slot: immediately terminate hardware playback and release Bluetooth radio
                 PauseSlot(slotIndex);
             }
         }
 
-        /// <summary>
-        /// Pauses the specified slot by completely shutting down its WASAPI render client.
-        /// Stopping and disposing the audio client tells Windows to immediately close the A2DP stream,
-        /// completely freeing 100% of the PC's single Bluetooth radio transceiver for the remaining active headset!
-        /// </summary>
         private void PauseSlot(int slotIndex)
         {
-            switch (slotIndex)
-            {
-                case 1:
-                    _isSlot1UserPaused = true;
-                    KillStreamSlot(1);
-                    break;
-                case 2:
-                    _isSlot2UserPaused = true;
-                    KillStreamSlot(2);
-                    break;
-                case 3:
-                    _isSlot3UserPaused = true;
-                    KillStreamSlot(3);
-                    break;
-            }
-
+            _audioEngine.PauseSlot(slotIndex);
             UpdateSlotPauseButtonUI(slotIndex, true);
-            AppLogger.Log($"[User Action] Slot {slotIndex} PAUSED.");
             Debug.WriteLine($"[User Action] Slot {slotIndex} PAUSED. Hardware stream closed & 100% Bluetooth radio airtime freed.");
         }
 
-        /// <summary>
-        /// Resumes streaming on a previously paused slot with ZERO AUDIO DRIFT.
-        /// Resolves the live Windows CoreAudio endpoint (essential for Bluetooth headsets rejoining after a phone call),
-        /// re-initializes a fresh WASAPI client, pre-fills exact calibrated silence padding,
-        /// and guarantees instant acoustic sync without ever needing to restart the master stream.
-        /// </summary>
         private void ResumeSlotWithCalibratedSync(int slotIndex)
         {
-            if (capture == null || !isStreaming) return;
+            if (!_audioEngine.HasCapture || !isStreaming) return;
 
             ComboBox cb = slotIndex switch
             {
@@ -1541,44 +911,9 @@ namespace SoundPair
                 return;
             }
 
-            // Fresh resolution from Windows Audio Endpoint Enumerator:
-            // When Bluetooth headsets rejoin after a phone call, stale cached COM pointers
-            // can report inactive. Resolving live from MMDeviceEnumerator guarantees we get
-            // the active, live device without needing to stop and restart the entire stream!
-            MMDevice? liveDev = null;
-            try
-            {
-                using var enumerator = new MMDeviceEnumerator();
-                var candidate = enumerator.GetDevice(dev.ID);
-                if (candidate != null && candidate.State == DeviceState.Active)
-                {
-                    liveDev = candidate;
-                }
-            }
-            catch { }
-
+            var cfg = GetSlotConfig(slotIndex);
+            var liveDev = _audioEngine.ResumeSlotWithCalibratedSync(slotIndex, dev, cfg.delayMs, cfg.volFactor, cfg.isHardwareBound);
             if (liveDev == null)
-            {
-                // Fallback: check all active endpoints by ID and FriendlyName in case Windows recreated the endpoint instance
-                try
-                {
-                    using var enumerator = new MMDeviceEnumerator();
-                    using var activeEndpoints = enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active);
-                    for (int i = 0; i < activeEndpoints.Count; i++)
-                    {
-                        var ep = activeEndpoints[i];
-                        if (string.Equals(ep.ID, dev.ID, StringComparison.OrdinalIgnoreCase) ||
-                            string.Equals(ep.FriendlyName, dev.FriendlyName, StringComparison.OrdinalIgnoreCase))
-                        {
-                            liveDev = ep;
-                            break;
-                        }
-                    }
-                }
-                catch { }
-            }
-
-            if (liveDev == null || liveDev.State != DeviceState.Active)
             {
                 Debug.WriteLine($"[User Action] Slot {slotIndex} cannot resume: {dev.FriendlyName} not active in Windows yet.");
                 if (lblStatus != null)
@@ -1589,24 +924,11 @@ namespace SoundPair
                 return;
             }
 
-            switch (slotIndex)
-            {
-                case 1:
-                    _isSlot1UserPaused = false;
-                    BindDevice1(liveDev);
-                    break;
-                case 2:
-                    _isSlot2UserPaused = false;
-                    BindDevice2(liveDev);
-                    break;
-                case 3:
-                    _isSlot3UserPaused = false;
-                    BindDevice3(liveDev);
-                    break;
-            }
+            if (slotIndex == 1) BindDevice1(liveDev);
+            else if (slotIndex == 2) BindDevice2(liveDev);
+            else if (slotIndex == 3) BindDevice3(liveDev);
 
-            // Fresh start ensures no corrupted WASAPI state or buffer underrun residue
-            StartSlotPlayback(slotIndex, liveDev);
+            UpdateSlotPauseButtonUI(slotIndex, false);
             Debug.WriteLine($"[User Action] Slot {slotIndex} RESUMED on reconnected device: {liveDev.FriendlyName} (Zero Drift).");
             if (lblStatus != null)
             {
@@ -1824,7 +1146,7 @@ namespace SoundPair
 
             _calActiveSlot = slotIndex;
             _recordedRawTaps.Clear();
-            _nudgeOffsetMs = 0;
+            _nudgeOffsetMs = 0; _calSession.MeasuredAdjustMs = 0;
             if (lblFineTuneVal != null) lblFineTuneVal.Text = "0 ms";
             if (btnApplyCal != null)
             {
@@ -1860,6 +1182,7 @@ namespace SoundPair
                 // Global section: show PC Speaker Mute & Auto Video Sync options, hide slot delay sliders
                 if (borderGlobalSpeakerCard != null) borderGlobalSpeakerCard.IsVisible = true;
                 if (borderGlobalSyncCard != null) borderGlobalSyncCard.IsVisible = true;
+                if (borderSlotDelayReadOnlyCard != null) borderSlotDelayReadOnlyCard.IsVisible = false;
                 if (borderSlotDelayCard != null)
                 {
                     borderSlotDelayCard.IsVisible = true;
@@ -1938,33 +1261,22 @@ namespace SoundPair
             if (lblCalModeHeader != null) lblCalModeHeader.Text = $"Slot {_calActiveSlot}: ";
             if (btnClearSaved != null) ToolTip.SetTip(btnClearSaved, $"Clear saved calibration profile for Slot {_calActiveSlot} and reset delay to 0 ms");
 
-            // Show slot delay card with only the corresponding slot slider
-            if (borderSlotDelayCard != null)
+            // Individual slot section: hide editable delay controls and show only the read-only calculated delay offset
+            if (borderSlotDelayCard != null) borderSlotDelayCard.IsVisible = false;
+            if (borderSlotDelayReadOnlyCard != null)
             {
-                borderSlotDelayCard.IsVisible = true;
-                if (lblDelayCardHeader != null) lblDelayCardHeader.Text = $"⏱ Slot {_calActiveSlot} Delay Offset";
-                _isUpdatingDelayText = true;
-                try
+                borderSlotDelayReadOnlyCard.IsVisible = true;
+                int slotDelay = _calActiveSlot switch
                 {
-                    if (gridDelaySlot1 != null)
-                    {
-                        gridDelaySlot1.IsVisible = _calActiveSlot == 1;
-                        if (_calActiveSlot == 1 && txtDelay1 != null) txtDelay1.Text = delay1Ms.ToString();
-                    }
-                    if (gridDelaySlot2 != null)
-                    {
-                        gridDelaySlot2.IsVisible = _calActiveSlot == 2;
-                        if (_calActiveSlot == 2 && txtDelay2 != null) txtDelay2.Text = delay2Ms.ToString();
-                    }
-                    if (gridDelaySlot3 != null)
-                    {
-                        gridDelaySlot3.IsVisible = _calActiveSlot == 3;
-                        if (_calActiveSlot == 3 && txtDelay3 != null) txtDelay3.Text = delay3Ms.ToString();
-                    }
-                }
-                finally
+                    1 => delay1Ms,
+                    2 => delay2Ms,
+                    3 => delay3Ms,
+                    _ => 0
+                };
+                if (lblSlotReadOnlyDelayTitle != null) lblSlotReadOnlyDelayTitle.Text = $"⏱ Slot {_calActiveSlot} Delay Offset";
+                if (lblSlotReadOnlyDelay != null)
                 {
-                    _isUpdatingDelayText = false;
+                    lblSlotReadOnlyDelay.Text = slotDelay == 0 ? "0 ms (Base Device)" : $"{slotDelay} ms";
                 }
             }
 
@@ -2032,151 +1344,16 @@ namespace SoundPair
 
         private async Task StartCalAudioForCurrentSlotAsync()
         {
-            // Cancel any in-flight calibration audio initialization
-            CancellationTokenSource cts;
-            try
-            {
-                _calAudioCts?.Cancel();
-                _calAudioCts?.Dispose();
-            }
-            catch { }
-            cts = new CancellationTokenSource();
-            _calAudioCts = cts;
-            var token = cts.Token;
-
-            int slot = _calActiveSlot;
-            MMDevice? dev1 = GetDeviceFromCombo(comboDevice1);
-            MMDevice? dev2 = GetDeviceFromCombo(comboDevice2);
-            MMDevice? dev3 = GetDeviceFromCombo(comboDevice3);
-            MMDevice? singleDev = GetActiveCalDevice();
-
-            await _calAudioLock.WaitAsync();
-            try
-            {
-                if (token.IsCancellationRequested || !isVisualCalibrating) return;
-
-                await Task.Run(() =>
-                {
-                    StopCalAudioInternal();
-                    if (token.IsCancellationRequested) return;
-
-                    if (slot == 0)
-                    {
-                        var activeDevs = new (MMDevice? dev, int slot)[]
-                        {
-                            (dev1, 1),
-                            (dev2, 2),
-                            (dev3, 3)
-                        };
-
-                        foreach (var (dev, slotIndex) in activeDevs)
-                        {
-                            if (token.IsCancellationRequested) break;
-                            if (dev == null) continue;
-                            try
-                            {
-                                bool isWireless = IsWirelessDevice(dev);
-                                int latency = isWireless ? 100 : 50;
-                                string mmcss = isWireless ? "Audio" : "Pro Audio";
-
-                                var mixFormat = GetDeviceMixFormat(dev);
-                                var provider = new CalibrationClickProvider(mixFormat.SampleRate, mixFormat.Channels);
-                                var player = new WasapiPlayerBuilder()
-                                    .WithDevice(dev)
-                                    .WithLatency(latency)
-                                    .WithMmcssThreadPriority(mmcss)
-                                    .Build();
-
-                                player.Init(provider);
-                                player.Play();
-                                lock (_globalCalOutputs)
-                                {
-                                    _globalCalOutputs.Add((player, provider, slotIndex, isWireless));
-                                }
-                            }
-                            catch (Exception ex)
-                            {
-                                AppLogger.LogError($"GlobalCalAudio Slot {slotIndex}", ex);
-                            }
-                        }
-                        return;
-                    }
-
-                    if (singleDev == null || token.IsCancellationRequested) return;
-                    try
-                    {
-                        bool isWireless = IsWirelessDevice(singleDev);
-                        int latency = isWireless ? 100 : 50;
-                        string mmcss = isWireless ? "Audio" : "Pro Audio";
-
-                        var mixFormat = GetDeviceMixFormat(singleDev);
-                        var provider = new CalibrationClickProvider(mixFormat.SampleRate, mixFormat.Channels);
-                        var player = new WasapiPlayerBuilder()
-                            .WithDevice(singleDev)
-                            .WithLatency(latency)
-                            .WithMmcssThreadPriority(mmcss)
-                            .Build();
-
-                        player.Init(provider);
-                        player.Play();
-                        _calClickProvider = provider;
-                        _calPlayer = player;
-                    }
-                    catch (Exception ex)
-                    {
-                        AppLogger.LogError($"CalAudio Slot {slot}", ex);
-                    }
-                });
-            }
-            catch (Exception ex)
-            {
-                AppLogger.LogError("StartCalAudioForCurrentSlotAsync", ex);
-            }
-            finally
-            {
-                _calAudioLock.Release();
-            }
+            if (!isVisualCalibrating) return;
+            await _audioEngine.StartCalibrationAudioAsync(
+                _calActiveSlot,
+                GetDeviceFromCombo(comboDevice1),
+                GetDeviceFromCombo(comboDevice2),
+                GetDeviceFromCombo(comboDevice3),
+                GetActiveCalDevice());
         }
 
-        private void StopCalAudio()
-        {
-            try
-            {
-                _calAudioCts?.Cancel();
-            }
-            catch { }
-
-            _ = Task.Run(async () =>
-            {
-                await _calAudioLock.WaitAsync();
-                try
-                {
-                    StopCalAudioInternal();
-                }
-                finally
-                {
-                    _calAudioLock.Release();
-                }
-            });
-        }
-
-        private void StopCalAudioInternal()
-        {
-            lock (_globalCalOutputs)
-            {
-                foreach (var (player, _, _, _) in _globalCalOutputs)
-                {
-                    try { player.Stop(); } catch { }
-                    try { player.Dispose(); } catch { }
-                }
-                _globalCalOutputs.Clear();
-            }
-
-            try { _calPlayer?.Stop(); } catch { }
-            try { _calPlayer?.Dispose(); } catch { }
-            _calPlayer = null;
-            _calClickProvider = null;
-        }
+        private void StopCalAudio() => _audioEngine.StopCalibrationAudio();
 
         private void BtnTriggerDrop_Click(object? sender, RoutedEventArgs e)
         {
@@ -2190,7 +1367,7 @@ namespace SoundPair
                 if (_recordedRawTaps.Count >= 3)
                 {
                     _recordedRawTaps.Clear();
-                    _nudgeOffsetMs = 0;
+                    _nudgeOffsetMs = 0; _calSession.MeasuredAdjustMs = 0;
                     if (lblFineTuneVal != null) lblFineTuneVal.Text = "0 ms";
                     UpdateTapDisplay();
                 }
@@ -2215,7 +1392,7 @@ namespace SoundPair
                         ShowWarning("Please select at least one active output device first.");
                         return;
                     }
-                    if (_globalCalOutputs.Count == 0)
+                    if (!_audioEngine.HasGlobalCalOutputs)
                     {
                         await StartCalAudioForCurrentSlotAsync();
                     }
@@ -2229,7 +1406,7 @@ namespace SoundPair
                         return;
                     }
 
-                    if (_calPlayer == null)
+                    if (!_audioEngine.HasSingleCalPlayer)
                     {
                         await StartCalAudioForCurrentSlotAsync();
                     }
@@ -2322,29 +1499,7 @@ namespace SoundPair
             _impactTimestamp = Stopwatch.GetTimestamp();
             _awaitingTap = true;
 
-            if (_calActiveSlot == 0)
-            {
-                // Global mode: play transient to all active outputs with their configured delay offsets and base padding
-                foreach (var (_, provider, slot, isWireless) in _globalCalOutputs)
-                {
-                    int delay = slot switch
-                    {
-                        1 => delay1Ms,
-                        2 => delay2Ms,
-                        3 => delay3Ms,
-                        _ => 0
-                    };
-                    int basePadding = GetBasePaddingMs(isWireless);
-                    provider.Trigger(basePadding + delay);
-                }
-            }
-            else
-            {
-                var dev = GetActiveCalDevice();
-                bool isWireless = dev != null && IsWirelessDevice(dev);
-                int basePadding = GetBasePaddingMs(isWireless);
-                _calClickProvider?.Trigger(basePadding);
-            }
+            _audioEngine.TriggerCalibrationImpact(_calActiveSlot, GetActiveCalDevice(), delay1Ms, delay2Ms, delay3Ms);
 
             TriggerImpactRipple();
             lblStagePrompt.Text = "🔊 SOUND PLAYED! Press [SPACEBAR] NOW!";
@@ -2442,7 +1597,7 @@ namespace SoundPair
                 if (_recordedRawTaps.Count >= 3)
                 {
                     _recordedRawTaps.Clear();
-                    _nudgeOffsetMs = 0;
+                    _nudgeOffsetMs = 0; _calSession.MeasuredAdjustMs = 0;
                     if (lblFineTuneVal != null) lblFineTuneVal.Text = "0 ms";
                     UpdateTapDisplay();
                 }
@@ -2511,33 +1666,9 @@ namespace SoundPair
 
         private int CalculateEffectiveLatency()
         {
-            if (_recordedRawTaps.Count == 0)
-            {
-                if (_calActiveSlot == 0)
-                {
-                    return Math.Max(0, globalOffsetMs + _nudgeOffsetMs);
-                }
-                var dev = GetActiveCalDevice();
-                int? saved = dev != null ? GetSavedProfileLatency(dev.FriendlyName) : null;
-                if (saved.HasValue) return Math.Max(0, saved.Value + _nudgeOffsetMs);
-                return 0;
-            }
-
-            double avgRaw = _recordedRawTaps.Average();
-
-            double result;
-            if (chkHumanReaction?.IsChecked == true)
-            {
-                // Compensate 200ms human reaction time
-                result = Math.Max(0, avgRaw - 200.0);
-            }
-            else
-            {
-                result = avgRaw;
-            }
-
-            result += _nudgeOffsetMs;
-            return Math.Max(0, (int)(Math.Round(result / 5.0) * 5));
+            var dev = GetActiveCalDevice();
+            int? saved = dev != null ? GetSavedProfileLatency(dev.FriendlyName) : null;
+            return _calSession.CalculateEffectiveLatency(globalOffsetMs, saved, chkHumanReaction?.IsChecked == true);
         }
 
         private void UpdateTapDisplay()
@@ -2551,7 +1682,7 @@ namespace SoundPair
                     if (globalOffsetMs > 0)
                     {
                         lblTapHistory.Text = $"Current global sync: {globalOffsetMs} ms";
-                        lblAvgLatency.Text = $"{globalOffsetMs + _nudgeOffsetMs} ms";
+                        lblAvgLatency.Text = $"{CalculateEffectiveLatency()} ms";
                         btnApplyCal.IsEnabled = true;
                     }
                     else
@@ -2569,7 +1700,7 @@ namespace SoundPair
                 if (saved.HasValue)
                 {
                     lblTapHistory.Text = $"Loaded from saved profile: {saved.Value} ms";
-                    lblAvgLatency.Text = $"{saved.Value + _nudgeOffsetMs} ms";
+                    lblAvgLatency.Text = $"{CalculateEffectiveLatency()} ms";
                     btnApplyCal.IsEnabled = true;
                 }
                 else
@@ -2605,7 +1736,7 @@ namespace SoundPair
                 _autoDropTimer?.Stop();
                 _autoDropTimer = null;
                 _recordedRawTaps.Clear();
-                _nudgeOffsetMs = 0;
+                _nudgeOffsetMs = 0; _calSession.MeasuredAdjustMs = 0;
                 if (lblFineTuneVal != null) lblFineTuneVal.Text = "0 ms";
                 if (borderFeedback != null) borderFeedback.IsVisible = false;
                 if (lblStagePrompt != null)
@@ -2617,10 +1748,34 @@ namespace SoundPair
             });
         }
 
+        private void BtnMeasuredMinus_Click(object? sender, RoutedEventArgs e) => SafeRun("BtnMeasuredMinus_Click", () => AdjustMeasuredLatency(-5));
+        private void BtnMeasuredPlus_Click(object? sender, RoutedEventArgs e) => SafeRun("BtnMeasuredPlus_Click", () => AdjustMeasuredLatency(5));
+
+        private void AdjustMeasuredLatency(int deltaMs)
+        {
+            if (_calActiveSlot == 0)
+            {
+                var d1 = GetDeviceFromCombo(comboDevice1);
+                var d2 = GetDeviceFromCombo(comboDevice2);
+                var d3 = GetDeviceFromCombo(comboDevice3);
+                if (d1 == null && d2 == null && d3 == null) return;
+            }
+            else if (GetActiveCalDevice() == null)
+            {
+                return;
+            }
+
+            if (deltaMs < 0 && CalculateEffectiveLatency() <= 0) return;
+
+            _calSession.MeasuredAdjustMs += deltaMs;
+            UpdateTapDisplay();
+        }
+
         private void BtnNudgeDown_Click(object? sender, RoutedEventArgs e)
         {
             SafeRun("BtnNudgeDown_Click", () =>
             {
+                if (CalculateEffectiveLatency() <= 0) return;
                 _nudgeOffsetMs -= 5;
                 if (lblFineTuneVal != null) lblFineTuneVal.Text = $"{_nudgeOffsetMs:+#;-#;0} ms";
                 UpdateTapDisplay();
@@ -2739,7 +1894,7 @@ namespace SoundPair
                     }
 
                     _recordedRawTaps.Clear();
-                    _nudgeOffsetMs = 0;
+                    _nudgeOffsetMs = 0; _calSession.MeasuredAdjustMs = 0;
                     if (lblFineTuneVal != null) lblFineTuneVal.Text = "0 ms";
 
                     UpdateCalibrationDisplayForCurrentSlot();
@@ -2757,7 +1912,7 @@ namespace SoundPair
                         SetSlotDelay(_calActiveSlot, 0, applyIfStreaming: false);
 
                         _recordedRawTaps.Clear();
-                        _nudgeOffsetMs = 0;
+                        _nudgeOffsetMs = 0; _calSession.MeasuredAdjustMs = 0;
                         if (lblFineTuneVal != null) lblFineTuneVal.Text = "0 ms";
 
                         TryAutoLoadProfilesForActiveDevices(forceEvenIfStreaming: true);
@@ -2775,7 +1930,7 @@ namespace SoundPair
                         SetSlotDelay(_calActiveSlot, 0, applyIfStreaming: false);
 
                         _recordedRawTaps.Clear();
-                        _nudgeOffsetMs = 0;
+                        _nudgeOffsetMs = 0; _calSession.MeasuredAdjustMs = 0;
                         if (lblFineTuneVal != null) lblFineTuneVal.Text = "0 ms";
                         UpdateCalibrationDisplayForCurrentSlot();
                     }
@@ -2832,7 +1987,7 @@ namespace SoundPair
                     lblPlayerSyncStatus.Text = result;
                     lblPlayerSyncStatus.Foreground = result.StartsWith("🟢")
                         ? Brushes.LightGreen
-                        : new SolidColorBrush(Color.FromRgb(160, 174, 192));
+                        : SyncIdleBrush;
                 }
             }
             catch (Exception ex)
@@ -2964,130 +2119,24 @@ namespace SoundPair
 
             try
             {
-                isStreaming = true;
                 btnStart.IsEnabled = false;
-
-                // 1. Automatic "Silence This PC" speaker muting to prevent local room echo
-                try
-                {
-                    using var enumerator = new MMDeviceEnumerator();
-                    defaultRenderDevice = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
-                    if (defaultRenderDevice != null)
-                    {
-                        _originalSpeakerMuteState = defaultRenderDevice.AudioEndpointVolume.Mute;
-                        cachedSysVol = defaultRenderDevice.AudioEndpointVolume.MasterVolumeLevelScalar;
-                        bool shouldMute = chkMuteDefaultDevice?.IsChecked == true;
-                        defaultRenderDevice.AudioEndpointVolume.Mute = shouldMute;
-                        defaultRenderDevice.AudioEndpointVolume.OnVolumeNotification += OnSystemVolumeNotification;
-                    }
-                }
-                catch
-                {
-                    cachedSysVol = 1.0f;
-                }
-
-                lblStatus.Text = "Status: Waking up Bluetooth radios...";
                 lblStatus.Foreground = Brushes.Orange;
-                await ExecuteBluetoothHardwareHandshake(dev1, dev2, dev3);
 
-                lblStatus.Text = "Status: Initializing native streams...";
-                activeId1 = dev1?.ID;
-                activeId2 = dev2?.ID;
-                activeId3 = dev3?.ID;
-
-                // 2. Native Windows 11 Process Loopback: Captures full pre-mute system audio across all apps with zero drivers
-                uint currentPid = (uint)System.Diagnostics.Process.GetCurrentProcess().Id;
-                try
-                {
-                    capture = await new WasapiRecorderBuilder()
-                        .WithProcessLoopback(currentPid, ProcessLoopbackMode.ExcludeTargetProcessTree)
-                        .WithFormat(WaveFormat.CreateIeeeFloatWaveFormat(48000, 2))
-                        .BuildAsync();
-                }
-                catch
-                {
-                    // Graceful fallback if on an older Windows release
-                    capture = new WasapiRecorderBuilder()
-                        .WithLoopbackCapture()
-                        .WithFormat(WaveFormat.CreateIeeeFloatWaveFormat(48000, 2))
-                        .Build();
-                }
-
-                // Reset pause states on start
-                _isSlot1UserPaused = _isSlot2UserPaused = _isSlot3UserPaused = false;
                 UpdateSlotPauseButtonUI(1, false);
                 UpdateSlotPauseButtonUI(2, false);
                 UpdateSlotPauseButtonUI(3, false);
 
-                // Start playback on all active slots with independent, low-latency 800ms buffers
-                if (dev1 != null) StartSlotPlayback(1, dev1);
-                if (dev2 != null) StartSlotPlayback(2, dev2);
-                if (dev3 != null) StartSlotPlayback(3, dev3);
-
-                byte[] transferBuffer = new byte[8192];
-                UpdateMaxBacklogLimits();
-
-                capture.DataAvailable += (buffer, flags, devicePosition, qpcPosition) =>
-                {
-                    try
-                    {
-                        if (buffer.Length > 0)
-                        {
-                            if (transferBuffer.Length < buffer.Length)
-                            {
-                                transferBuffer = new byte[buffer.Length];
-                            }
-
-                            if ((flags & AudioClientBufferFlags.Silent) != 0)
-                            {
-                                Array.Clear(transferBuffer, 0, buffer.Length);
-                            }
-                            else
-                            {
-                                buffer.CopyTo(transferBuffer);
-                            }
-
-                            // Independent, lock-free, isolated writes per slot:
-                            // When one headset is paused (for phone call) or moves to a distance,
-                            // its buffer stops receiving samples. Freeing Bluetooth radio bandwidth
-                            // ensures the other active headset never stutters, breaks, or pauses!
-                            var b1 = buffer1;
-                            if (b1 != null && !_slot1Stalled && !_isSlot1UserPaused && b1.BufferedBytes <= _maxBacklogBytes1)
-                            {
-                                try { b1.AddSamples(transferBuffer, 0, buffer.Length); }
-                                catch { _slot1Stalled = true; }
-                            }
-
-                            var b2 = buffer2;
-                            if (b2 != null && !_slot2Stalled && !_isSlot2UserPaused && b2.BufferedBytes <= _maxBacklogBytes2)
-                            {
-                                try { b2.AddSamples(transferBuffer, 0, buffer.Length); }
-                                catch { _slot2Stalled = true; }
-                            }
-
-                            var b3 = buffer3;
-                            if (b3 != null && !_slot3Stalled && !_isSlot3UserPaused && b3.BufferedBytes <= _maxBacklogBytes3)
-                            {
-                                try { b3.AddSamples(transferBuffer, 0, buffer.Length); }
-                                catch { _slot3Stalled = true; }
-                            }
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        AppLogger.LogError("AudioCapture DataAvailable", ex);
-                        Debug.WriteLine($"[AudioCapture Error] {ex.Message}");
-                    }
-                };
-
-                // Start capture immediately
-                capture.StartRecording();
+                await _audioEngine.StartStreamingAsync(
+                    dev1, dev2, dev3,
+                    chkMuteDefaultDevice?.IsChecked == true,
+                    GetSlotConfig,
+                    status => lblStatus.Text = status);
 
                 ApplySystemAndAppVolumes();
 
                 btnStart.IsEnabled = false;
                 btnStop.IsEnabled = true;
-                btnStop.Background = new SolidColorBrush(Color.FromRgb(210, 60, 80));
+                btnStop.Background = StopActiveBrush;
                 btnStop.Foreground = Brushes.White;
 
                 comboDevice1.IsEnabled = comboDevice2.IsEnabled = comboDevice3.IsEnabled = false;
@@ -3106,7 +2155,6 @@ namespace SoundPair
             catch (Exception ex)
             {
                 AppLogger.LogError("BtnStart_Click Stream Failed", ex);
-                isStreaming = false;
                 ShowError($"Stream failed: {ex.Message}");
                 BtnStop_Click(null, null);
             }
@@ -3116,19 +2164,16 @@ namespace SoundPair
             }
         }
 
-        private void OnSystemVolumeNotification(AudioVolumeNotificationData data)
+        private void OnSystemMuteObserved(bool muted)
         {
-            cachedSysVol = data.MasterVolume;
-            ApplySystemAndAppVolumes();
-
             if (chkMuteDefaultDevice != null)
             {
                 Dispatcher.UIThread.Post(() =>
                 {
-                    if (chkMuteDefaultDevice != null && chkMuteDefaultDevice.IsChecked != data.Muted)
+                    if (chkMuteDefaultDevice != null && chkMuteDefaultDevice.IsChecked != muted)
                     {
                         _isSyncingSpeakerMute = true;
-                        chkMuteDefaultDevice.IsChecked = data.Muted;
+                        chkMuteDefaultDevice.IsChecked = muted;
                         _isSyncingSpeakerMute = false;
                     }
                 });
@@ -3140,20 +2185,16 @@ namespace SoundPair
             if (_isSyncingSpeakerMute) return;
             bool shouldMute = chkMuteDefaultDevice?.IsChecked == true;
 
-            if (isStreaming && defaultRenderDevice != null)
+            if (isStreaming)
             {
-                try
+                _audioEngine.SetDefaultSpeakerMute(shouldMute);
+                if (lblStatus != null)
                 {
-                    defaultRenderDevice.AudioEndpointVolume.Mute = shouldMute;
-                    if (lblStatus != null)
-                    {
-                        lblStatus.Text = shouldMute
-                            ? "Status: Streaming live audio (PC speaker muted)"
-                            : "Status: Streaming live audio (PC speaker unmuted)";
-                        lblStatus.Foreground = Brushes.LightGreen;
-                    }
+                    lblStatus.Text = shouldMute
+                        ? "Status: Streaming live audio (PC speaker muted)"
+                        : "Status: Streaming live audio (PC speaker unmuted)";
+                    lblStatus.Foreground = Brushes.LightGreen;
                 }
-                catch { }
             }
         }
 
@@ -3166,11 +2207,7 @@ namespace SoundPair
                 _lastUserVol1ChangeTime = Stopwatch.GetTimestamp();
                 lblVol1Val.Text = $"{(int)sliderVol1.Value}%";
                 float volFactor = (float)(sliderVol1.Value / 100.0);
-
-                if (sampleChannel1 != null)
-                {
-                    sampleChannel1.Volume = cachedSysVol * (boundDevice1 != null ? 1.0f : volFactor);
-                }
+                ApplySystemAndAppVolumes();
 
                 if (boundDevice1 != null)
                 {
@@ -3188,11 +2225,7 @@ namespace SoundPair
                 _lastUserVol2ChangeTime = Stopwatch.GetTimestamp();
                 lblVol2Val.Text = $"{(int)sliderVol2.Value}%";
                 float volFactor = (float)(sliderVol2.Value / 100.0);
-
-                if (sampleChannel2 != null)
-                {
-                    sampleChannel2.Volume = cachedSysVol * (boundDevice2 != null ? 1.0f : volFactor);
-                }
+                ApplySystemAndAppVolumes();
 
                 if (boundDevice2 != null)
                 {
@@ -3210,11 +2243,7 @@ namespace SoundPair
                 _lastUserVol3ChangeTime = Stopwatch.GetTimestamp();
                 lblVol3Val.Text = $"{(int)sliderVol3.Value}%";
                 float volFactor = (float)(sliderVol3.Value / 100.0);
-
-                if (sampleChannel3 != null)
-                {
-                    sampleChannel3.Volume = cachedSysVol * (boundDevice3 != null ? 1.0f : volFactor);
-                }
+                ApplySystemAndAppVolumes();
 
                 if (boundDevice3 != null)
                 {
@@ -3313,8 +2342,8 @@ namespace SoundPair
                     var originalFg = btn.Foreground;
 
                     btn.Content = "Saved! ✓";
-                    btn.Background = new SolidColorBrush(Color.FromRgb(30, 58, 43));
-                    btn.Foreground = new SolidColorBrush(Color.FromRgb(112, 255, 160));
+                    btn.Background = SavedBtnBgBrush;
+                    btn.Foreground = SavedBtnFgBrush;
                     await Task.Delay(1500);
                     btn.Content = originalContent;
                     btn.Background = originalBg;
@@ -3347,8 +2376,9 @@ namespace SoundPair
                             case 3: delay3Ms = clamped; break;
                         }
 
-                        UpdateMaxBacklogLimits();
-                        UpdateGlobalOffset(Math.Max(delay1Ms, Math.Max(delay2Ms, delay3Ms)));
+                        _audioEngine.SetSlotDelayValues(delay1Ms, delay2Ms, delay3Ms);
+                        _audioEngine.UpdateMaxBacklogLimits();
+                        RecalculateGlobalOffsetFromSlots();
 
                         if (isStreaming)
                         {
@@ -3409,15 +2439,35 @@ namespace SoundPair
                 _isUpdatingDelayText = false;
             }
 
-            UpdateMaxBacklogLimits();
+            _audioEngine.SetSlotDelayValues(delay1Ms, delay2Ms, delay3Ms);
+            _audioEngine.UpdateMaxBacklogLimits();
             if (applyIfStreaming)
             {
-                UpdateGlobalOffset(Math.Max(delay1Ms, Math.Max(delay2Ms, delay3Ms)));
+                RecalculateGlobalOffsetFromSlots();
                 if (isStreaming)
                 {
                     DebounceApplyDelays();
                 }
             }
+        }
+
+        private void RecalculateGlobalOffsetFromSlots()
+        {
+            int EffectiveSlotLatency(ComboBox cb, int slotDelayMs)
+            {
+                var dev = GetDeviceFromCombo(cb);
+                if (dev == null) return 0;
+                int baseLat = GetSavedProfileLatency(dev.FriendlyName) ?? 0;
+                return baseLat + slotDelayMs;
+            }
+
+            int effectiveMax = Math.Max(
+                EffectiveSlotLatency(comboDevice1, delay1Ms),
+                Math.Max(
+                    EffectiveSlotLatency(comboDevice2, delay2Ms),
+                    EffectiveSlotLatency(comboDevice3, delay3Ms)));
+
+            UpdateGlobalOffset(effectiveMax);
         }
 
         private void DebounceApplyDelays()
@@ -3430,10 +2480,7 @@ namespace SoundPair
                     _delayDebounceTimer?.Stop();
                     if (isStreaming)
                     {
-                        lock (_bufferLock)
-                        {
-                            ApplyDelays();
-                        }
+                        ApplyDelays();
                     }
                 };
             }
@@ -3443,42 +2490,15 @@ namespace SoundPair
 
         private void ApplySystemAndAppVolumes()
         {
-            if (sampleChannel1 != null) sampleChannel1.Volume = cachedSysVol * (boundDevice1 != null ? 1.0f : (float)(sliderVol1.Value / 100.0));
-            if (sampleChannel2 != null) sampleChannel2.Volume = cachedSysVol * (boundDevice2 != null ? 1.0f : (float)(sliderVol2.Value / 100.0));
-            if (sampleChannel3 != null) sampleChannel3.Volume = cachedSysVol * (boundDevice3 != null ? 1.0f : (float)(sliderVol3.Value / 100.0));
+            _audioEngine.ApplySystemAndAppVolumes(
+                (float)(sliderVol1.Value / 100.0), boundDevice1 != null,
+                (float)(sliderVol2.Value / 100.0), boundDevice2 != null,
+                (float)(sliderVol3.Value / 100.0), boundDevice3 != null);
         }
 
         private void ApplyDelays()
         {
-            if (capture == null) return;
-            int blockAlign = capture.WaveFormat.BlockAlign;
-
-            // Only apply silence delay padding to active, non-paused slots
-            if (!_isSlot1UserPaused)
-                ApplyBufferDelay(buffer1, GetBasePaddingMs(_isSlot1Wireless) + delay1Ms, blockAlign);
-            if (!_isSlot2UserPaused)
-                ApplyBufferDelay(buffer2, GetBasePaddingMs(_isSlot2Wireless) + delay2Ms, blockAlign);
-            if (!_isSlot3UserPaused)
-                ApplyBufferDelay(buffer3, GetBasePaddingMs(_isSlot3Wireless) + delay3Ms, blockAlign);
-
-            UpdateMaxBacklogLimits();
-        }
-
-        private void ApplyBufferDelay(BufferedWaveProvider? buf, int delayMs, int blockAlign)
-        {
-            if (buf == null) return;
-            buf.ClearBuffer();
-            if (delayMs > 0 && capture != null)
-            {
-                long bytesNeeded = (long)capture.WaveFormat.AverageBytesPerSecond * delayMs / 1000;
-                bytesNeeded -= bytesNeeded % blockAlign;
-
-                if (bytesNeeded > 0)
-                {
-                    int toAdd = (int)Math.Min(bytesNeeded, (long)SilenceBuffer.Length);
-                    buf.AddSamples(SilenceBuffer, 0, toAdd);
-                }
-            }
+            _audioEngine.ApplyDelays(delay1Ms, delay2Ms, delay3Ms);
         }
 
         private void BtnStop_Click(object? sender, RoutedEventArgs? e)
@@ -3488,47 +2508,17 @@ namespace SoundPair
                 _mediaPlayerWatcherTimer?.Stop();
                 _mediaPlayerSyncService.ResetSyncedTracking();
 
-                if (defaultRenderDevice != null)
-                {
-                    try { defaultRenderDevice.AudioEndpointVolume.OnVolumeNotification -= OnSystemVolumeNotification; } catch { }
-                    try { defaultRenderDevice.AudioEndpointVolume.Mute = _originalSpeakerMuteState; } catch { }
-                    try { defaultRenderDevice.Dispose(); } catch { }
-                    defaultRenderDevice = null;
-                }
+                _audioEngine.StopStreaming();
 
-                try { capture?.StopRecording(); } catch { }
-                try { out1?.Stop(); } catch { }
-                try { out2?.Stop(); } catch { }
-                try { out3?.Stop(); } catch { }
-
-                try { capture?.Dispose(); } catch { }
-                capture = null;
-                try { out1?.Dispose(); } catch { }
-                out1 = null;
-                try { out2?.Dispose(); } catch { }
-                out2 = null;
-                try { out3?.Dispose(); } catch { }
-                out3 = null;
-
-                lock (_bufferLock)
-                {
-                    buffer1 = buffer2 = buffer3 = null;
-                }
-                sampleChannel1 = sampleChannel2 = sampleChannel3 = null;
-                activeId1 = activeId2 = activeId3 = null;
-                _slot1Stalled = _slot2Stalled = _slot3Stalled = false;
-                _isSlot1UserPaused = _isSlot2UserPaused = _isSlot3UserPaused = false;
                 UpdateSlotPauseButtonUI(1, false);
                 UpdateSlotPauseButtonUI(2, false);
                 UpdateSlotPauseButtonUI(3, false);
-                _maxBacklogBytes1 = _maxBacklogBytes2 = _maxBacklogBytes3 = int.MaxValue;
 
-                isStreaming = false;
                 if (btnStart != null) btnStart.IsEnabled = true;
                 if (btnStop != null)
                 {
                     btnStop.IsEnabled = false;
-                    btnStop.Background = new SolidColorBrush(Color.FromRgb(51, 51, 51));
+                    btnStop.Background = StopIdleBrush;
                     btnStop.Foreground = Brushes.White;
                 }
 
@@ -3545,7 +2535,7 @@ namespace SoundPair
                 if (lblPlayerSyncStatus != null)
                 {
                     lblPlayerSyncStatus.Text = "⚡ Auto-Sync: Idle (Ready for PotPlayer / VLC / MPC-HC)";
-                    lblPlayerSyncStatus.Foreground = new SolidColorBrush(Color.FromRgb(160, 174, 192));
+                    lblPlayerSyncStatus.Foreground = SyncIdleBrush;
                 }
 
                 // Refresh device dropdowns in case headsets connected/disconnected while streaming
@@ -3561,6 +2551,7 @@ namespace SoundPair
         protected override void OnClosing(WindowClosingEventArgs e)
         {
             _isClosing = true;
+            _audioEngine.MarkClosing();
             try
             {
                 _mediaPlayerWatcherTimer?.Stop();

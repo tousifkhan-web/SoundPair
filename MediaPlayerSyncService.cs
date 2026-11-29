@@ -203,25 +203,48 @@ namespace SoundPair
 
         private static (Process? proc, string type) FindActivePlayerProcess()
         {
-            foreach (var (procName, playerType) in TargetPlayers)
+            Process[] allProcs;
+            try
             {
+                allProcs = Process.GetProcesses();
+            }
+            catch
+            {
+                return (null, string.Empty);
+            }
+
+            Process? matched = null;
+            string matchedType = string.Empty;
+            int bestPriority = int.MaxValue;
+
+            foreach (var p in allProcs)
+            {
+                bool keep = false;
                 try
                 {
-                    var procs = Process.GetProcessesByName(procName);
-                    if (procs.Length > 0)
+                    string name = p.ProcessName;
+                    for (int i = 0; i < TargetPlayers.Length && i < bestPriority; i++)
                     {
-                        var matched = procs[0];
-                        for (int i = 1; i < procs.Length; i++)
+                        if (string.Equals(name, TargetPlayers[i].ProcessName, StringComparison.OrdinalIgnoreCase))
                         {
-                            try { procs[i].Dispose(); } catch { }
+                            matched?.Dispose();
+                            matched = p;
+                            matchedType = TargetPlayers[i].PlayerType;
+                            bestPriority = i;
+                            keep = true;
+                            break;
                         }
-                        return (matched, playerType);
                     }
                 }
                 catch { }
+
+                if (!keep)
+                {
+                    try { p.Dispose(); } catch { }
+                }
             }
 
-            return (null, string.Empty);
+            return (matched, matchedType);
         }
 
         public void ResetSyncedTracking()
