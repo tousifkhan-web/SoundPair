@@ -126,6 +126,7 @@ internal sealed class AudioEngineService : IDisposable
     private volatile bool _isSlot2UserPaused;
     private volatile bool _isSlot3UserPaused;
     private volatile bool _isStreaming;
+    private volatile bool _stopRequested;
     private volatile bool _isClosing;
 
     public bool IsStreaming => _isStreaming;
@@ -228,6 +229,7 @@ internal sealed class AudioEngineService : IDisposable
         // Ensure any active calibration WASAPI players are stopped before opening streaming outputs
         StopCalibrationAudio();
 
+        _stopRequested = false;
         _isStreaming = true;
 
         // 1. Mute default PC speaker to prevent local room echo (journaled for crash recovery)
@@ -251,6 +253,7 @@ internal sealed class AudioEngineService : IDisposable
 
         onStatus?.Invoke("Status: Waking up Bluetooth radios...");
         await ExecuteBluetoothHardwareHandshake(dev1, dev2, dev3);
+        if (_isClosing || _stopRequested) { StopStreaming(); return; }
 
         onStatus?.Invoke("Status: Initializing native streams...");
         _activeIds[0] = dev1?.ID;
@@ -273,6 +276,8 @@ internal sealed class AudioEngineService : IDisposable
                 .WithFormat(WaveFormat.CreateIeeeFloatWaveFormat(48000, 2))
                 .Build();
         }
+
+        if (_isClosing || _stopRequested) { StopStreaming(); return; }
 
         _isSlot1UserPaused = _isSlot2UserPaused = _isSlot3UserPaused = false;
 
@@ -340,6 +345,7 @@ internal sealed class AudioEngineService : IDisposable
 
     public void StopStreaming()
     {
+        _stopRequested = true;
         if (_defaultRenderDevice != null)
         {
             try { _defaultRenderDevice.AudioEndpointVolume.OnVolumeNotification -= OnSystemVolumeNotification; } catch { }
@@ -568,17 +574,21 @@ internal sealed class AudioEngineService : IDisposable
         _delayMs[1] = Math.Max(0, delay2Ms);
         _delayMs[2] = Math.Max(0, delay3Ms);
 
-        if (!_isSlot1UserPaused && _delayLines[0] != null) _delayLines[0]!.DelayMs = _delayMs[0];
-        if (!_isSlot2UserPaused && _delayLines[1] != null) _delayLines[1]!.DelayMs = _delayMs[1];
-        if (!_isSlot3UserPaused && _delayLines[2] != null) _delayLines[2]!.DelayMs = _delayMs[2];
+        lock (_bufferLock)
+        {
+            if (!_isSlot1UserPaused && _delayLines[0] != null) _delayLines[0]!.DelayMs = _delayMs[0];
+            if (!_isSlot2UserPaused && _delayLines[1] != null) _delayLines[1]!.DelayMs = _delayMs[1];
+            if (!_isSlot3UserPaused && _delayLines[2] != null) _delayLines[2]!.DelayMs = _delayMs[2];
+        }
 
         UpdateMaxBacklogLimits();
     }
 
     public void UpdateMaxBacklogLimits()
     {
-        if (_capture == null) return;
-        int bps = _capture.WaveFormat.AverageBytesPerSecond;
+        var cap = _capture;
+        if (cap == null) return;
+        int bps = cap.WaveFormat.AverageBytesPerSecond;
         const int extraMs = 1500;
 
         for (int i = 0; i < SlotCount; i++)
@@ -590,18 +600,22 @@ internal sealed class AudioEngineService : IDisposable
 
     public void ApplySystemAndAppVolumes(float vol1, bool bound1, float vol2, bool bound2, float vol3, bool bound3)
     {
-        if (_sampleChannels[0] != null) _sampleChannels[0]!.Volume = _cachedSysVol * (bound1 ? 1.0f : vol1);
-        if (_sampleChannels[1] != null) _sampleChannels[1]!.Volume = _cachedSysVol * (bound2 ? 1.0f : vol2);
-        if (_sampleChannels[2] != null) _sampleChannels[2]!.Volume = _cachedSysVol * (bound3 ? 1.0f : vol3);
+        lock (_bufferLock)
+        {
+            if (_sampleChannels[0] != null) _sampleChannels[0]!.Volume = _cachedSysVol * (bound1 ? 1.0f : vol1);
+            if (_sampleChannels[1] != null) _sampleChannels[1]!.Volume = _cachedSysVol * (bound2 ? 1.0f : vol2);
+            if (_sampleChannels[2] != null) _sampleChannels[2]!.Volume = _cachedSysVol * (bound3 ? 1.0f : vol3);
+        }
     }
 
     public void SetDefaultSpeakerMute(bool shouldMute)
     {
-        if (_isStreaming && _defaultRenderDevice != null)
+        var dev = _defaultRenderDevice;
+        if (_isStreaming && dev != null)
         {
             try
             {
-                _defaultRenderDevice.AudioEndpointVolume.Mute = shouldMute;
+                dev.AudioEndpointVolume.Mute = shouldMute;
             }
             catch { }
         }
