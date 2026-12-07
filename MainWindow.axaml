@@ -617,6 +617,51 @@
                         </Grid>
                     </Border>
 
+                    <!-- Global Settings Card: Stream & Trackpad Stability (Global Calibration Section) -->
+                    <Border x:Name="borderGlobalStabilityCard" Background="#252525" CornerRadius="5" BorderBrush="#383838" BorderThickness="1" Padding="10,7" Margin="0,0,0,5" IsVisible="True">
+                        <StackPanel Spacing="6">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Grid.Column="0" VerticalAlignment="Center">
+                                    <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                        <TextBlock Text="🛡" FontFamily="Segoe UI Emoji, Segoe UI Symbol, sans-serif" FontSize="12" VerticalAlignment="Center"/>
+                                        <TextBlock Text="Protect Near Headset (Auto-Pause Far)" FontSize="11.5" FontWeight="SemiBold" Foreground="#FFFFFF" VerticalAlignment="Center"/>
+                                    </StackPanel>
+                                    <TextBlock Text="Auto-pauses a stalled out-of-range headset and auto-resumes when back" FontSize="10" Foreground="{StaticResource TextSec}" Margin="20,1,0,0" TextWrapping="Wrap"/>
+                                </StackPanel>
+                                <CheckBox Grid.Column="1" x:Name="chkAutoIsolateFarHeadset"
+                                          IsChecked="True"
+                                          VerticalAlignment="Center"
+                                          IsCheckedChanged="ChkAutoIsolateFarHeadset_Changed"
+                                          ToolTip.Tip="Automatically pauses a failing/out-of-range Bluetooth headset to stop stuttering on the near headset, and auto-resumes it when signal returns."/>
+                            </Grid>
+
+                            <Border Height="1" Background="#343434"/>
+
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Grid.Column="0" VerticalAlignment="Center">
+                                    <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                        <TextBlock Text="🖱" FontFamily="Segoe UI Emoji, Segoe UI Symbol, sans-serif" FontSize="12" VerticalAlignment="Center"/>
+                                        <TextBlock Text="Trackpad Safe Mode (No MMCSS)" FontSize="11.5" FontWeight="SemiBold" Foreground="#FFFFFF" VerticalAlignment="Center"/>
+                                    </StackPanel>
+                                    <TextBlock Text="Skips 1ms MMCSS priority to help avoid I2C touchpad freezes on long runs" FontSize="10" Foreground="{StaticResource TextSec}" Margin="20,1,0,0" TextWrapping="Wrap"/>
+                                </StackPanel>
+                                <CheckBox Grid.Column="1" x:Name="chkDisableMmcss"
+                                          IsChecked="False"
+                                          VerticalAlignment="Center"
+                                          IsCheckedChanged="ChkDisableMmcss_Changed"
+                                          ToolTip.Tip="Avoids Windows MMCSS high-priority audio scheduling on playback threads. Helpful if your laptop's I2C trackpad freezes after long streaming sessions (takes effect when starting playback)."/>
+                            </Grid>
+                        </StackPanel>
+                    </Border>
+
                     <!-- Global Video & Media Player Sync Card (Global Calibration Section) -->
                     <Border x:Name="borderGlobalSyncCard" Background="#252525" CornerRadius="5" BorderBrush="#383838" BorderThickness="1" Padding="10,8" Margin="0,0,0,5" IsVisible="True">
                         <StackPanel Spacing="6">

@@ -32,6 +32,7 @@ namespace SoundPair
 
         private volatile int _currentOffsetMs = 0;
         private volatile bool _isStreaming = false;
+        private volatile string _activePlayerStatus = "None";
 
         /// <summary>
         /// Current global video-delay offset in milliseconds to broadcast to the browser extension.
@@ -54,7 +55,11 @@ namespace SoundPair
         /// <summary>
         /// Active desktop or web media player status description.
         /// </summary>
-        public string ActivePlayerStatus { get; set; } = "None";
+        public string ActivePlayerStatus
+        {
+            get => _activePlayerStatus;
+            set => _activePlayerStatus = value ?? "None";
+        }
 
         public int Port => _port;
         public bool IsRunning => _isRunning;
@@ -74,9 +79,10 @@ namespace SoundPair
 
                 for (int attempt = 0; attempt < 3; attempt++)
                 {
+                    HttpListener? listener = null;
                     try
                     {
-                        var listener = new HttpListener();
+                        listener = new HttpListener();
                         listener.Prefixes.Add($"http://127.0.0.1:{_port}/");
                         listener.Start();
 
@@ -85,15 +91,19 @@ namespace SoundPair
                         Debug.WriteLine($"[BrowserSyncServer] Started on http://127.0.0.1:{_port}/");
 
                         // Spawn background listen loop
-                        Task.Run(() => ListenLoopAsync(listener, _cts.Token));
+                        _ = Task.Run(() => ListenLoopAsync(listener, _cts.Token));
                         return;
                     }
                     catch (Exception ex)
                     {
+                        try { listener?.Close(); } catch { }
                         Debug.WriteLine($"[BrowserSyncServer] Failed port {_port}: {ex.Message}");
                         _port++;
                     }
                 }
+
+                try { _cts?.Dispose(); } catch { }
+                _cts = null;
             }
         }
 
@@ -108,9 +118,9 @@ namespace SoundPair
                 {
                     if (!listener.IsListening) break;
 
-                    var context = await listener.GetContextAsync();
+                    var context = await listener.GetContextAsync().ConfigureAwait(false);
                     // Process each request asynchronously on thread pool
-                    _ = Task.Run(() => HandleRequestSafe(context));
+                    _ = Task.Run(() => HandleRequestSafe(context), CancellationToken.None);
                 }
                 catch (HttpListenerException)
                 {
@@ -122,11 +132,15 @@ namespace SoundPair
                     // Normal during Stop() / Dispose()
                     break;
                 }
+                catch (InvalidOperationException)
+                {
+                    break;
+                }
                 catch (Exception ex)
                 {
                     Debug.WriteLine($"[BrowserSyncServer] Listen exception: {ex.Message}");
                     if (!_isRunning || token.IsCancellationRequested) break;
-                    await Task.Delay(200, CancellationToken.None);
+                    await Task.Delay(200, CancellationToken.None).ConfigureAwait(false);
                 }
             }
         }
@@ -190,7 +204,22 @@ namespace SoundPair
         private static string EscapeJson(string s)
         {
             if (string.IsNullOrEmpty(s)) return string.Empty;
-            return s.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\n", " ").Replace("\r", "");
+            var sb = new StringBuilder(s.Length);
+            foreach (char c in s)
+            {
+                switch (c)
+                {
+                    case '\\': sb.Append("\\\\"); break;
+                    case '\"': sb.Append("\\\""); break;
+                    case '\r': break;
+                    case '\n': sb.Append(' '); break;
+                    case '\t': sb.Append("\\t"); break;
+                    default:
+                        if (c >= ' ') sb.Append(c);
+                        break;
+                }
+            }
+            return sb.ToString();
         }
 
         /// <summary>
@@ -206,8 +235,13 @@ namespace SoundPair
                 try
                 {
                     _cts?.Cancel();
+                    _cts?.Dispose();
                 }
                 catch { }
+                finally
+                {
+                    _cts = null;
+                }
 
                 try
                 {
@@ -232,6 +266,7 @@ namespace SoundPair
         {
             Stop();
             try { _cts?.Dispose(); } catch { }
+            GC.SuppressFinalize(this);
         }
     }
 }

@@ -2,7 +2,7 @@
 
 function updatePopupUI() {
   chrome.runtime.sendMessage({ type: "GET_SOUNDPAIR_STATE" }, (state) => {
-    if (!state) return;
+    if (chrome.runtime.lastError || !state) return;
 
     const appStatus = document.getElementById("appStatus");
     const streamState = document.getElementById("streamState");

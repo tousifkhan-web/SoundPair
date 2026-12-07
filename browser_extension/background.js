@@ -10,21 +10,21 @@ let soundPairState = {
 };
 
 let lastBroadcastState = "";
-const PORTS_TO_CHECK = [48888, 48889];
+const PORTS_TO_CHECK = [48888, 48889, 48890];
 let pollTimerId = null;
 
 async function pollSoundPair() {
   let found = false;
 
   for (const port of PORTS_TO_CHECK) {
+    let timeoutId = null;
     try {
       const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 800);
+      timeoutId = setTimeout(() => controller.abort(), 800);
 
       const res = await fetch(`http://127.0.0.1:${port}/offset`, {
         signal: controller.signal
       });
-      clearTimeout(timeoutId);
 
       if (res.ok) {
         const data = await res.json();
@@ -41,6 +41,8 @@ async function pollSoundPair() {
       }
     } catch (e) {
       // Port unreachable, check next
+    } finally {
+      if (timeoutId !== null) clearTimeout(timeoutId);
     }
   }
 
@@ -84,5 +86,4 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.type === "GET_SOUNDPAIR_STATE") {
     sendResponse(soundPairState);
   }
-  return true;
 });

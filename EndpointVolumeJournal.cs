@@ -10,6 +10,8 @@ namespace SoundPair;
 /// while SoundPair is active, so an unexpected crash or Task Manager termination is cleanly
 /// recovered on the next launch.
 /// </summary>
+internal sealed record RecoveredPlayerSync(int Pid, string PlayerType, int OffsetMs, bool ViaHttp);
+
 internal sealed class EndpointVolumeJournal
 {
     private sealed class JournalEntry
@@ -18,6 +20,10 @@ internal sealed class EndpointVolumeJournal
         public bool DidChangeDefaultDevice { get; set; }
         public string? DefaultSpeakerId { get; set; }
         public bool? OriginalMuteState { get; set; }
+        public int SyncedPlayerPid { get; set; }
+        public string? SyncedPlayerType { get; set; }
+        public int SyncedPlayerOffsetMs { get; set; }
+        public bool SyncedViaHttp { get; set; }
         public DateTime TimestampUtc { get; set; }
     }
 
@@ -37,8 +43,9 @@ internal sealed class EndpointVolumeJournal
     /// Checks for a leftover journal from an unclean shutdown and restores the recorded
     /// default device and mute state before SoundPair modifies any endpoints.
     /// </summary>
-    public void RecoverIfDirty(Func<string, bool> setDefaultDevice)
+    public void RecoverIfDirty(Func<string, bool> setDefaultDevice, out RecoveredPlayerSync? recoveredPlayer)
     {
+        recoveredPlayer = null;
         lock (_lock)
         {
             if (!File.Exists(_journalPath)) return;
@@ -49,6 +56,14 @@ internal sealed class EndpointVolumeJournal
                 var entry = JsonSerializer.Deserialize<JournalEntry>(json);
                 if (entry != null)
                 {
+                    if (entry.SyncedPlayerPid > 0 && !string.IsNullOrWhiteSpace(entry.SyncedPlayerType) && entry.SyncedPlayerOffsetMs > 0)
+                    {
+                        recoveredPlayer = new RecoveredPlayerSync(
+                            entry.SyncedPlayerPid,
+                            entry.SyncedPlayerType,
+                            entry.SyncedPlayerOffsetMs,
+                            entry.SyncedViaHttp);
+                    }
                     if (!string.IsNullOrEmpty(entry.DefaultSpeakerId) && entry.OriginalMuteState.HasValue)
                     {
                         try
@@ -115,7 +130,39 @@ internal sealed class EndpointVolumeJournal
         {
             _current.DefaultSpeakerId = null;
             _current.OriginalMuteState = null;
-            if (!_current.DidChangeDefaultDevice)
+            if (!_current.DidChangeDefaultDevice && _current.SyncedPlayerPid <= 0)
+            {
+                DeleteJournalFileNoThrow();
+            }
+            else
+            {
+                PersistNoThrow();
+            }
+        }
+    }
+
+    public void RecordSyncedPlayer(int pid, string playerType, int offsetMs, bool viaHttp)
+    {
+        lock (_lock)
+        {
+            _current.SyncedPlayerPid = pid;
+            _current.SyncedPlayerType = playerType;
+            _current.SyncedPlayerOffsetMs = offsetMs;
+            _current.SyncedViaHttp = viaHttp;
+            _current.TimestampUtc = DateTime.UtcNow;
+            PersistNoThrow();
+        }
+    }
+
+    public void ClearSyncedPlayer()
+    {
+        lock (_lock)
+        {
+            _current.SyncedPlayerPid = 0;
+            _current.SyncedPlayerType = null;
+            _current.SyncedPlayerOffsetMs = 0;
+            _current.SyncedViaHttp = false;
+            if (!_current.DidChangeDefaultDevice && string.IsNullOrEmpty(_current.DefaultSpeakerId))
             {
                 DeleteJournalFileNoThrow();
             }
@@ -140,7 +187,9 @@ internal sealed class EndpointVolumeJournal
         try
         {
             string json = JsonSerializer.Serialize(_current);
-            File.WriteAllText(_journalPath, json);
+            string tmpPath = _journalPath + ".tmp";
+            File.WriteAllText(tmpPath, json);
+            File.Move(tmpPath, _journalPath, overwrite: true);
         }
         catch { }
     }

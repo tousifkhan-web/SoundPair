@@ -11,6 +11,8 @@ namespace SoundPair;
 /// </summary>
 internal sealed class DeviceProfileService
 {
+    private static readonly JsonSerializerOptions s_jsonWriteOptions = new() { WriteIndented = true };
+    private readonly object _lock = new();
     private readonly string _profilesFilePath;
     private Dictionary<string, int> _profiles = new(StringComparer.OrdinalIgnoreCase);
 
@@ -59,57 +61,76 @@ internal sealed class DeviceProfileService
 
     public void Load()
     {
-        try
+        lock (_lock)
         {
-            if (File.Exists(_profilesFilePath))
+            try
             {
-                string json = File.ReadAllText(_profilesFilePath);
-                var dict = JsonSerializer.Deserialize<Dictionary<string, int>>(json);
-                if (dict != null)
+                if (File.Exists(_profilesFilePath))
                 {
-                    _profiles = new Dictionary<string, int>(dict, StringComparer.OrdinalIgnoreCase);
+                    string json = File.ReadAllText(_profilesFilePath);
+                    var dict = JsonSerializer.Deserialize<Dictionary<string, int>>(json);
+                    if (dict != null)
+                    {
+                        _profiles = new Dictionary<string, int>(dict, StringComparer.OrdinalIgnoreCase);
+                    }
                 }
             }
+            catch (Exception ex)
+            {
+                AppLogger.LogError("DeviceProfileService.Load", ex);
+            }
         }
-        catch { }
     }
 
     public void SaveDeviceProfile(string deviceName, int latencyMs)
     {
-        try
+        lock (_lock)
         {
-            string pureName = GetPureDeviceName(deviceName) ?? deviceName;
-            _profiles[pureName] = latencyMs;
-            _profiles[deviceName] = latencyMs;
-
-            // Clear any stale manual delay override so the newly calibrated profile takes effect immediately
-            _profiles.Remove($"delay_{pureName}");
-            _profiles.Remove($"delay_{deviceName}");
-            var staleDelays = _profiles.Keys.Where(k =>
-                k.StartsWith("delay_", StringComparison.OrdinalIgnoreCase) &&
-                k.Length >= 12 && pureName.Length >= 6 &&
-                (pureName.Contains(k.Substring(6), StringComparison.OrdinalIgnoreCase) ||
-                 k.Substring(6).Contains(pureName, StringComparison.OrdinalIgnoreCase))).ToList();
-            foreach (var key in staleDelays)
+            try
             {
-                _profiles.Remove(key);
-            }
+                string pureName = GetPureDeviceName(deviceName) ?? deviceName;
+                _profiles[pureName] = latencyMs;
+                _profiles[deviceName] = latencyMs;
 
-            SaveFile();
+                // Clear any stale manual delay override so the newly calibrated profile takes effect immediately
+                _profiles.Remove($"delay_{pureName}");
+                _profiles.Remove($"delay_{deviceName}");
+                var staleDelays = _profiles.Keys.Where(k =>
+                {
+                    if (!k.StartsWith("delay_", StringComparison.OrdinalIgnoreCase)) return false;
+                    string keyDev = k.Substring(6);
+                    return IsFuzzyDeviceMatch(keyDev, pureName);
+                }).ToList();
+                foreach (var key in staleDelays)
+                {
+                    _profiles.Remove(key);
+                }
+
+                SaveFile();
+            }
+            catch (Exception ex)
+            {
+                AppLogger.LogError("DeviceProfileService.SaveDeviceProfile", ex);
+            }
         }
-        catch { }
     }
 
     public void SaveDeviceDelay(string deviceName, int delayMs)
     {
-        try
+        lock (_lock)
         {
-            string pureName = GetPureDeviceName(deviceName) ?? deviceName;
-            _profiles[$"delay_{pureName}"] = delayMs;
-            _profiles[$"delay_{deviceName}"] = delayMs;
-            SaveFile();
+            try
+            {
+                string pureName = GetPureDeviceName(deviceName) ?? deviceName;
+                _profiles[$"delay_{pureName}"] = delayMs;
+                _profiles[$"delay_{deviceName}"] = delayMs;
+                SaveFile();
+            }
+            catch (Exception ex)
+            {
+                AppLogger.LogError("DeviceProfileService.SaveDeviceDelay", ex);
+            }
         }
-        catch { }
     }
 
     public int? GetSavedDeviceDelay(string? rawDeviceName)
@@ -117,23 +138,24 @@ internal sealed class DeviceProfileService
         if (string.IsNullOrEmpty(rawDeviceName) || rawDeviceName.StartsWith("--")) return null;
         string pure = GetPureDeviceName(rawDeviceName) ?? rawDeviceName;
 
-        if (_profiles.TryGetValue($"delay_{pure}", out int d1)) return d1;
-        if (_profiles.TryGetValue($"delay_{rawDeviceName}", out int d2)) return d2;
-
-        foreach (var kvp in _profiles)
+        lock (_lock)
         {
-            if (kvp.Key.StartsWith("delay_", StringComparison.OrdinalIgnoreCase))
+            if (_profiles.TryGetValue($"delay_{pure}", out int d1)) return d1;
+            if (_profiles.TryGetValue($"delay_{rawDeviceName}", out int d2)) return d2;
+
+            foreach (var kvp in _profiles)
             {
-                string keyName = kvp.Key.Substring(6);
-                if (keyName.Length >= 6 && pure.Length >= 6 &&
-                    (pure.Contains(keyName, StringComparison.OrdinalIgnoreCase) ||
-                     keyName.Contains(pure, StringComparison.OrdinalIgnoreCase)))
+                if (kvp.Key.StartsWith("delay_", StringComparison.OrdinalIgnoreCase))
                 {
-                    return kvp.Value;
+                    string keyName = kvp.Key.Substring(6);
+                    if (IsFuzzyDeviceMatch(keyName, pure))
+                    {
+                        return kvp.Value;
+                    }
                 }
             }
+            return null;
         }
-        return null;
     }
 
     public int? GetSavedProfileLatency(string? rawDeviceName)
@@ -141,56 +163,91 @@ internal sealed class DeviceProfileService
         if (string.IsNullOrEmpty(rawDeviceName) || rawDeviceName.StartsWith("--")) return null;
         string pure = GetPureDeviceName(rawDeviceName) ?? rawDeviceName;
 
-        if (_profiles.TryGetValue(pure, out int lat1)) return lat1;
-        if (_profiles.TryGetValue(rawDeviceName, out int lat2)) return lat2;
-
-        foreach (var kvp in _profiles)
+        lock (_lock)
         {
-            if (kvp.Key.StartsWith("delay_", StringComparison.OrdinalIgnoreCase)) continue;
-            if (kvp.Key.Length >= 6 && pure.Length >= 6 &&
-                (pure.Contains(kvp.Key, StringComparison.OrdinalIgnoreCase) ||
-                 kvp.Key.Contains(pure, StringComparison.OrdinalIgnoreCase)))
+            if (_profiles.TryGetValue(pure, out int lat1)) return lat1;
+            if (_profiles.TryGetValue(rawDeviceName, out int lat2)) return lat2;
+
+            foreach (var kvp in _profiles)
             {
-                return kvp.Value;
+                if (kvp.Key.StartsWith("delay_", StringComparison.OrdinalIgnoreCase)) continue;
+                if (IsFuzzyDeviceMatch(kvp.Key, pure))
+                {
+                    return kvp.Value;
+                }
             }
+            return null;
         }
-        return null;
     }
 
     public void ClearDeviceProfile(string deviceName)
     {
-        try
+        lock (_lock)
         {
-            string pure = GetPureDeviceName(deviceName) ?? deviceName;
-            _profiles.Remove(pure);
-            _profiles.Remove(deviceName);
-            _profiles.Remove($"delay_{pure}");
-            _profiles.Remove($"delay_{deviceName}");
-
-            var toRemove = _profiles.Keys.Where(k =>
-                k.Equals(pure, StringComparison.OrdinalIgnoreCase) ||
-                k.Equals(deviceName, StringComparison.OrdinalIgnoreCase) ||
-                k.Equals($"delay_{pure}", StringComparison.OrdinalIgnoreCase) ||
-                k.Equals($"delay_{deviceName}", StringComparison.OrdinalIgnoreCase) ||
-                (k.Length >= 6 && pure.Length >= 6 && (pure.Contains(k, StringComparison.OrdinalIgnoreCase) || k.Contains(pure, StringComparison.OrdinalIgnoreCase)))).ToList();
-
-            foreach (var key in toRemove)
+            try
             {
-                _profiles.Remove(key);
-            }
+                string pure = GetPureDeviceName(deviceName) ?? deviceName;
+                _profiles.Remove(pure);
+                _profiles.Remove(deviceName);
+                _profiles.Remove($"delay_{pure}");
+                _profiles.Remove($"delay_{deviceName}");
 
-            SaveFile();
+                var toRemove = _profiles.Keys.Where(k =>
+                {
+                    if (k.Equals(pure, StringComparison.OrdinalIgnoreCase) ||
+                        k.Equals(deviceName, StringComparison.OrdinalIgnoreCase) ||
+                        k.Equals($"delay_{pure}", StringComparison.OrdinalIgnoreCase) ||
+                        k.Equals($"delay_{deviceName}", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return true;
+                    }
+
+                    string keyDev = k.StartsWith("delay_", StringComparison.OrdinalIgnoreCase)
+                        ? k.Substring(6)
+                        : k;
+                    return IsFuzzyDeviceMatch(keyDev, pure);
+                }).ToList();
+
+                foreach (var key in toRemove)
+                {
+                    _profiles.Remove(key);
+                }
+
+                SaveFile();
+            }
+            catch (Exception ex)
+            {
+                AppLogger.LogError("DeviceProfileService.ClearDeviceProfile", ex);
+            }
         }
-        catch { }
+    }
+
+    private static bool IsGenericDeviceWord(string name)
+        => name.Equals("Speakers", StringComparison.OrdinalIgnoreCase)
+        || name.Equals("Headphones", StringComparison.OrdinalIgnoreCase)
+        || name.Equals("Headset", StringComparison.OrdinalIgnoreCase)
+        || name.Equals("Digital Audio", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsFuzzyDeviceMatch(string candidate, string target)
+    {
+        if (candidate.Length < 6 || target.Length < 6) return false;
+        if (IsGenericDeviceWord(candidate) || IsGenericDeviceWord(target)) return false;
+        return target.Contains(candidate, StringComparison.OrdinalIgnoreCase)
+            || candidate.Contains(target, StringComparison.OrdinalIgnoreCase);
     }
 
     private void SaveFile()
     {
         try
         {
-            string json = JsonSerializer.Serialize(_profiles, new JsonSerializerOptions { WriteIndented = true });
-            File.WriteAllText(_profilesFilePath, json);
+            string json = JsonSerializer.Serialize(_profiles, s_jsonWriteOptions);
+            string tmpPath = _profilesFilePath + ".tmp";
+            File.WriteAllText(tmpPath, json);
+            File.Move(tmpPath, _profilesFilePath, overwrite: true);
         }
-        catch { }
+        catch (Exception ex)
+        {
+            AppLogger.LogError("DeviceProfileService.SaveFile", ex);
+        }
     }
 }

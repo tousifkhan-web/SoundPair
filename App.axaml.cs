@@ -1,19 +1,33 @@
 using System;
-using System.Runtime.InteropServices;
-using System.Threading;
 using Avalonia;
 using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Markup.Xaml;
+using Avalonia.Threading;
 
 namespace SoundPair;
 
 public partial class App : Application
 {
-    private static Mutex? _mutex;
-    private static bool _ownsMutex;
+    internal static event Action? WakeupRequested;
 
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    private static extern int MessageBoxW(IntPtr hWnd, string text, string caption, uint type);
+    internal static void RaiseWakeup()
+    {
+        try
+        {
+            Dispatcher.UIThread.Post(() =>
+            {
+                try
+                {
+                    WakeupRequested?.Invoke();
+                }
+                catch (Exception ex)
+                {
+                    AppLogger.LogError("WakeupRequested", ex);
+                }
+            });
+        }
+        catch { }
+    }
 
     public override void Initialize()
     {
@@ -21,48 +35,20 @@ public partial class App : Application
     }
 
     /// <summary>
-    /// Configures application lifetime and enforces single-instance process execution.
+    /// Configures application lifetime. Single-instance enforcement is handled in Program.Main
+    /// prior to Avalonia initialization to guarantee clean startup and shutdown.
     /// </summary>
     public override void OnFrameworkInitializationCompleted()
     {
-        // Don't run single-instance mutex check or shutdown in XAML designer preview
         if (Avalonia.Controls.Design.IsDesignMode)
         {
             base.OnFrameworkInitializationCompleted();
             return;
         }
 
-        // Single-instance named mutex lock scoped to the local session
-        const string mutexName = @"Local\{SoundPair-Tri-Audio-Unique-Lock}";
-        try
-        {
-            _mutex = new Mutex(true, mutexName, out _ownsMutex);
-        }
-        catch (AbandonedMutexException)
-        {
-            // Mutex was abandoned by a previous crashed instance; we now own it safely
-            _ownsMutex = true;
-        }
-
-        if (!_ownsMutex)
-        {
-            // Another instance is already active: inform the user and terminate cleanly
-            MessageBoxW(
-                IntPtr.Zero,
-                "Sound Pair is already running in the background!\n\nPlease check your Windows taskbar.",
-                "App Already Running",
-                0x00000040 /* MB_ICONINFORMATION */ | 0x00000000 /* MB_OK */);
-
-            if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktopExit)
-            {
-                desktopExit.Shutdown();
-            }
-            return;
-        }
-
         if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
         {
-            Avalonia.Threading.Dispatcher.UIThread.UnhandledException += (s, e) =>
+            Dispatcher.UIThread.UnhandledException += (s, e) =>
             {
                 AppLogger.LogError("UI THREAD UNHANDLED EXCEPTION (Recovered)", e.Exception);
                 e.Handled = true;
@@ -76,7 +62,7 @@ public partial class App : Application
     }
 
     /// <summary>
-    /// Clean shutdown hook to restore Windows system default audio device and release Mutex.
+    /// Clean shutdown hook to restore Windows system default audio device.
     /// </summary>
     private void OnAppExit(object? sender, ControlledApplicationLifetimeExitEventArgs e)
     {
@@ -85,16 +71,5 @@ public partial class App : Application
         {
             mw.RestoreOriginalDefaultDevice();
         }
-
-        if (_ownsMutex)
-        {
-            try
-            {
-                _mutex?.ReleaseMutex();
-            }
-            catch { }
-        }
-        _mutex?.Dispose();
-        _mutex = null;
     }
 }
