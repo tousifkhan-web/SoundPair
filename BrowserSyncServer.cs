@@ -22,12 +22,13 @@ namespace SoundPair
     /// 4. The extension automatically delays HTML5 <video> frames by that exact offset, providing flawless lip-sync.
     /// 5. Full Cross-Origin Resource Sharing (CORS) headers are included to support all browser extensions.
     /// </summary>
-    public class BrowserSyncServer : IDisposable
+    public sealed class BrowserSyncServer : IDisposable
     {
         private HttpListener? _listener;
         private CancellationTokenSource? _cts;
-        private int _port = 48888;
+        private volatile int _port = 48888;
         private volatile bool _isRunning = false;
+        private volatile bool _disposed = false;
         private readonly object _lock = new object();
 
         private volatile int _currentOffsetMs = 0;
@@ -72,10 +73,11 @@ namespace SoundPair
         {
             lock (_lock)
             {
-                if (_isRunning) return;
+                if (_disposed || _isRunning) return;
 
                 _port = preferredPort;
                 _cts = new CancellationTokenSource();
+                CancellationToken token = _cts.Token;
 
                 for (int attempt = 0; attempt < 3; attempt++)
                 {
@@ -90,8 +92,8 @@ namespace SoundPair
                         _isRunning = true;
                         Debug.WriteLine($"[BrowserSyncServer] Started on http://127.0.0.1:{_port}/");
 
-                        // Spawn background listen loop
-                        _ = Task.Run(() => ListenLoopAsync(listener, _cts.Token));
+                        // Spawn background listen loop with captured token so concurrent Stop() cannot race _cts.Token
+                        _ = Task.Run(() => ListenLoopAsync(listener, token), CancellationToken.None);
                         return;
                     }
                     catch (Exception ex)
@@ -102,6 +104,7 @@ namespace SoundPair
                     }
                 }
 
+                _port = preferredPort;
                 try { _cts?.Dispose(); } catch { }
                 _cts = null;
             }
@@ -156,15 +159,25 @@ namespace SoundPair
                 var req = context.Request;
                 res = context.Response;
 
-                // Add CORS headers for browser extension compatibility
+                // Add CORS + Chromium Private Network Access headers for browser extension compatibility
                 res.Headers.Add("Access-Control-Allow-Origin", "*");
-                res.Headers.Add("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+                res.Headers.Add("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
                 res.Headers.Add("Access-Control-Allow-Headers", "Content-Type");
+                res.Headers.Add("Access-Control-Allow-Private-Network", "true");
+                res.Headers.Add("Cache-Control", "no-store");
 
                 // Handle CORS pre-flight OPTIONS request
-                if (req.HttpMethod == "OPTIONS")
+                if (string.Equals(req.HttpMethod, "OPTIONS", StringComparison.OrdinalIgnoreCase))
                 {
                     res.StatusCode = (int)HttpStatusCode.NoContent;
+                    return;
+                }
+
+                bool isHead = string.Equals(req.HttpMethod, "HEAD", StringComparison.OrdinalIgnoreCase);
+                bool isGet = string.Equals(req.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase);
+                if (!isGet && !isHead)
+                {
+                    res.StatusCode = (int)HttpStatusCode.MethodNotAllowed;
                     return;
                 }
 
@@ -179,7 +192,10 @@ namespace SoundPair
                     string json = $"{{\"status\":\"ok\",\"offsetMs\":{CurrentOffsetMs},\"isStreaming\":{(IsStreaming ? "true" : "false")},\"activePlayer\":\"{EscapeJson(ActivePlayerStatus)}\",\"port\":{_port}}}";
                     byte[] buffer = Encoding.UTF8.GetBytes(json);
                     res.ContentLength64 = buffer.Length;
-                    res.OutputStream.Write(buffer, 0, buffer.Length);
+                    if (!isHead)
+                    {
+                        res.OutputStream.Write(buffer, 0, buffer.Length);
+                    }
                 }
                 else
                 {
@@ -264,9 +280,8 @@ namespace SoundPair
 
         public void Dispose()
         {
+            _disposed = true;
             Stop();
-            try { _cts?.Dispose(); } catch { }
-            GC.SuppressFinalize(this);
         }
     }
 }

@@ -1,12 +1,39 @@
 // SoundPair Video Sync - Popup Script
 
+let isUpdating = false;
+
+function renderDisconnected() {
+  const appStatus = document.getElementById("appStatus");
+  const streamState = document.getElementById("streamState");
+  const offsetVal = document.getElementById("offsetVal");
+  if (appStatus) {
+    appStatus.textContent = "Disconnected";
+    appStatus.className = "badge badge-offline";
+  }
+  if (streamState) {
+    streamState.textContent = "Idle";
+    streamState.style.color = "#E0E0E0";
+  }
+  if (offsetVal) {
+    offsetVal.textContent = "0 ms";
+  }
+}
+
 function updatePopupUI() {
+  if (isUpdating) return;
+  isUpdating = true;
+
   chrome.runtime.sendMessage({ type: "GET_SOUNDPAIR_STATE" }, (state) => {
-    if (chrome.runtime.lastError || !state) return;
+    isUpdating = false;
+    if (chrome.runtime.lastError || !state) {
+      renderDisconnected();
+      return;
+    }
 
     const appStatus = document.getElementById("appStatus");
     const streamState = document.getElementById("streamState");
     const offsetVal = document.getElementById("offsetVal");
+    if (!appStatus || !streamState || !offsetVal) return;
 
     if (state.connected) {
       appStatus.textContent = `Connected (${state.port})`;
@@ -16,7 +43,7 @@ function updatePopupUI() {
       appStatus.className = "badge badge-offline";
     }
 
-    if (state.isStreaming) {
+    if (state.connected && state.isStreaming) {
       streamState.textContent = "Streaming 🟢";
       streamState.style.color = "#2ECC71";
     } else {
@@ -24,7 +51,10 @@ function updatePopupUI() {
       streamState.style.color = "#E0E0E0";
     }
 
-    offsetVal.textContent = state.offsetMs > 0 ? `+${state.offsetMs} ms (Delays Video)` : "0 ms";
+    const offsetMs = Number(state.offsetMs) || 0;
+    offsetVal.textContent = (state.connected && state.isStreaming && offsetMs > 0)
+      ? `+${offsetMs} ms (Delays Video)`
+      : "0 ms";
   });
 }
 

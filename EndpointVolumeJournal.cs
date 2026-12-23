@@ -50,6 +50,7 @@ internal sealed class EndpointVolumeJournal
         {
             if (!File.Exists(_journalPath)) return;
 
+            bool shouldDelete = true;
             try
             {
                 string json = File.ReadAllText(_journalPath);
@@ -88,6 +89,10 @@ internal sealed class EndpointVolumeJournal
                         {
                             AppLogger.Log($"[Journal Recovery] Restored original default endpoint '{entry.OriginalDefaultDeviceId}'.");
                         }
+                        else
+                        {
+                            AppLogger.Log($"[Journal Recovery] Warning: Could not restore original default endpoint '{entry.OriginalDefaultDeviceId}' (device may be disconnected).");
+                        }
                     }
                 }
             }
@@ -97,7 +102,10 @@ internal sealed class EndpointVolumeJournal
             }
             finally
             {
-                DeleteJournalFileNoThrow();
+                if (shouldDelete)
+                {
+                    DeleteJournalFileNoThrow();
+                }
             }
         }
     }
@@ -186,12 +194,20 @@ internal sealed class EndpointVolumeJournal
     {
         try
         {
+            string? dir = Path.GetDirectoryName(_journalPath);
+            if (!string.IsNullOrEmpty(dir))
+            {
+                Directory.CreateDirectory(dir);
+            }
             string json = JsonSerializer.Serialize(_current);
             string tmpPath = _journalPath + ".tmp";
             File.WriteAllText(tmpPath, json);
             File.Move(tmpPath, _journalPath, overwrite: true);
         }
-        catch { }
+        catch (Exception ex)
+        {
+            AppLogger.LogError("EndpointVolumeJournal.Persist", ex);
+        }
     }
 
     private void DeleteJournalFileNoThrow()
@@ -203,6 +219,9 @@ internal sealed class EndpointVolumeJournal
                 File.Delete(_journalPath);
             }
         }
-        catch { }
+        catch (Exception ex)
+        {
+            AppLogger.LogError("EndpointVolumeJournal.Delete", ex);
+        }
     }
 }

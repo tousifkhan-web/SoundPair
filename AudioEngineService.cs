@@ -59,7 +59,8 @@ internal sealed class AudioEngineService : IDisposable
         {
             lock (_lock)
             {
-                _delayRemaining = Math.Max(0, (int)((long)_sampleRate * delayMs / 1000) * _channels);
+                long samples = (long)_sampleRate * Math.Max(0, delayMs) / 1000L * _channels;
+                _delayRemaining = (int)Math.Clamp(samples, 0L, int.MaxValue);
                 _position = 0;
             }
         }
@@ -96,12 +97,14 @@ internal sealed class AudioEngineService : IDisposable
     private sealed class SlotConsumeTracker : ISampleProvider
     {
         private readonly ISampleProvider _inner;
+        private readonly BufferedWaveProvider _sourceBuffer;
         private readonly AudioEngineService _engine;
         private readonly int _slotIdx;
 
-        public SlotConsumeTracker(ISampleProvider inner, AudioEngineService engine, int slotIdx)
+        public SlotConsumeTracker(ISampleProvider inner, BufferedWaveProvider sourceBuffer, AudioEngineService engine, int slotIdx)
         {
             _inner = inner;
+            _sourceBuffer = sourceBuffer;
             _engine = engine;
             _slotIdx = slotIdx;
         }
@@ -113,7 +116,7 @@ internal sealed class AudioEngineService : IDisposable
             int read = _inner.Read(buffer);
             if (read > 0)
             {
-                _engine.RecordSlotConsumed(_slotIdx, read);
+                _engine.RecordSlotConsumed(_slotIdx, read, _sourceBuffer.BufferedBytes == 0);
             }
             return read;
         }
@@ -139,10 +142,21 @@ internal sealed class AudioEngineService : IDisposable
 
     private readonly object _bufferLock = new();
     private readonly object _defaultDeviceLock = new();
+    private readonly object _captureLifecycleLock = new();
+    private readonly object[] _slotOpLocks = { new(), new(), new() };
+    private readonly long[] _slotGenerations = new long[SlotCount];
     private readonly EndpointVolumeJournal _journal;
 
     private WasapiRecorder? _capture;
+    private MMDevice? _captureFallbackDevice;
     private CaptureDataAvailableHandler? _captureDataHandler;
+    private EventHandler<StoppedEventArgs>? _captureStoppedHandler;
+    private long _streamCaptureStartTs;
+    private long _lastCapturePacketTs;
+    private long _lastCaptureNonSilentTs;
+    private long _lastCaptureGapLogTs;
+    private int _captureGapCount;
+    private int _captureRecoveryAttempts;
     private MMDevice? _defaultRenderDevice;
     private float _cachedSysVol = 1.0f;
     private bool _originalSpeakerMuteState;
@@ -166,7 +180,7 @@ internal sealed class AudioEngineService : IDisposable
     private readonly byte[] _trimScratchBuffer = new byte[16384];
     private readonly int[] _recoveryAttempts = new int[SlotCount];
     private const int MaxRecoveryAttempts = 4;
-    private const int WirelessTargetQueueMs = 25;
+    private const int WirelessTargetQueueMs = 35;
     private const int WiredTargetQueueMs = 15;
     private const int SoftDriftToleranceMs = 20;
     private const int WiredHardBacklogMarginMs = 85;
@@ -197,6 +211,7 @@ internal sealed class AudioEngineService : IDisposable
     private readonly long[] _lastHardTrimTs = new long[SlotCount];
     private readonly long[] _lastStopTs = new long[SlotCount];
     private readonly long[] _lastAutoPauseTs = new long[SlotCount];
+    private readonly long[] _slotUnderruns = new long[SlotCount];
     private readonly int[] _autoResumeFailures = new int[SlotCount];
     private readonly long[] _nextAutoResumeTs = new long[SlotCount];
     private readonly SemaphoreSlim _autoResumeSignal = new(0, int.MaxValue);
@@ -204,6 +219,8 @@ internal sealed class AudioEngineService : IDisposable
     private CancellationTokenSource? _autoResumeCts;
     private Task? _autoResumeTask;
     private long _nextStallEvalTs;
+    private long _stallEvalWindowStartTs;
+    private long _lastAllSlotsStallLogTs;
 
     private MMDeviceEnumerator? _notifEnumerator;
     private MMDeviceNotificationClient? _notifClient;
@@ -211,6 +228,8 @@ internal sealed class AudioEngineService : IDisposable
     private EventHandler<DeviceNotificationEventArgs>? _deviceAddedHandler;
 
     private int _isHandlingDeviceChange;
+    private int _deviceChangePending;
+    private int _deviceChangeResetPending;
     private readonly object _cleanupLock = new();
     private Task _cleanupTask = Task.CompletedTask;
 
@@ -218,13 +237,17 @@ internal sealed class AudioEngineService : IDisposable
     public bool AutoIsolateStalledWireless { get; set; } = true;
 
     // Unified Calibration Studio WASAPI playback state
+    private readonly object _calStateLock = new();
     private WasapiPlayer? _calPlayer;
     private MMDevice? _calPlayerDevice;
     private CalibrationClickProvider? _calClickProvider;
-    private readonly List<(WasapiPlayer player, MMDevice device, CalibrationClickProvider provider, int slotIndex, bool isWireless)> _globalCalOutputs = new();
+    private EventHandler<StoppedEventArgs>? _calPlayerStoppedHandler;
+    private readonly List<(WasapiPlayer player, MMDevice device, CalibrationClickProvider provider, int slotIndex, bool isWireless, EventHandler<StoppedEventArgs> stoppedHandler)> _globalCalOutputs = new();
     private readonly SemaphoreSlim _calAudioLock = new(1, 1);
     private readonly object _calCtsLock = new();
     private CancellationTokenSource? _calAudioCts;
+    private Task? _calInitTask;
+    private string? _calInitKey;
 
     private volatile bool _slot1Stalled;
     private volatile bool _slot2Stalled;
@@ -241,14 +264,15 @@ internal sealed class AudioEngineService : IDisposable
 
     public bool IsStreaming => _isStreaming;
     public bool IsInitializingStream => _isInitializingStream;
-    public bool HasCapture => _capture != null;
-    public float CachedSystemVolume => _cachedSysVol;
-    public bool HasGlobalCalOutputs { get { lock (_globalCalOutputs) return _globalCalOutputs.Count > 0; } }
-    public bool HasSingleCalPlayer => _calPlayer != null;
+    public bool HasCapture => Volatile.Read(ref _capture) != null;
+    public float CachedSystemVolume => Volatile.Read(ref _cachedSysVol);
+    public bool HasGlobalCalOutputs { get { lock (_calStateLock) return _globalCalOutputs.Count > 0; } }
+    public bool HasSingleCalPlayer { get { lock (_calStateLock) return _calPlayer != null; } }
 
     public event Action<bool>? SystemMuteObserved;
     public event Action? SystemVolumeChanged;
     public event Action<int>? SlotRecoveryNeeded;
+    public event Action? CaptureRecoveryNeeded;
     public event Action<int, string, string>? SlotAutoPaused;
     public event Action<int, string, string, bool>? SlotRestored;
 
@@ -263,7 +287,12 @@ internal sealed class AudioEngineService : IDisposable
         StopCalibrationAudio();
     }
 
-    public static int GetBasePaddingMs(bool isWireless) => isWireless ? 200 : 70;
+    public void ResetCaptureRecoveryCounter()
+    {
+        Interlocked.Exchange(ref _captureRecoveryAttempts, 0);
+    }
+
+    public static int GetBasePaddingMs(bool isWireless) => GetTargetQueueMs(isWireless);
 
     private static int GetTargetQueueMs(bool isWireless) => isWireless ? WirelessTargetQueueMs : WiredTargetQueueMs;
 
@@ -328,10 +357,20 @@ internal sealed class AudioEngineService : IDisposable
     public bool IsSlotPaused(int slotIndex)
         => IsSlotUserPaused(slotIndex) || IsSlotAutoPaused(slotIndex);
 
-    private void RecordSlotConsumed(int slotIdx, int samplesRead)
+    private void RecordSlotConsumed(int slotIdx, int samplesRead, bool sourceBufferEmpty)
     {
-        Volatile.Write(ref _lastConsumedTs[slotIdx], Stopwatch.GetTimestamp());
+        long nowTs = Stopwatch.GetTimestamp();
+        Volatile.Write(ref _lastConsumedTs[slotIdx], nowTs);
         Interlocked.Add(ref _consumedSamples[slotIdx], samplesRead);
+
+        if (sourceBufferEmpty && nowTs >= Volatile.Read(ref _trimGraceUntil[slotIdx]))
+        {
+            long lastAudioTs = Volatile.Read(ref _lastCaptureNonSilentTs);
+            if (lastAudioTs > 0 && ElapsedMs(lastAudioTs, nowTs) <= 500)
+            {
+                Interlocked.Increment(ref _slotUnderruns[slotIdx]);
+            }
+        }
     }
 
     private static long ElapsedMs(long startTs, long endTs)
@@ -342,7 +381,7 @@ internal sealed class AudioEngineService : IDisposable
         long nowTs = Stopwatch.GetTimestamp();
         lock (_bufferLock)
         {
-            var parts = new string[SlotCount];
+            var parts = new string[SlotCount + 1];
             for (int i = 0; i < SlotCount; i++)
             {
                 bool userPaused = IsSlotUserPaused(i + 1);
@@ -354,7 +393,7 @@ internal sealed class AudioEngineService : IDisposable
                 }
                 if (autoPaused)
                 {
-                    parts[i] = $"S{i + 1}:AutoPaused(fail={_autoResumeFailures[i]})";
+                    parts[i] = $"S{i + 1}:AutoPaused(fail={Volatile.Read(ref _autoResumeFailures[i])})";
                     continue;
                 }
                 var buf = _buffers[i];
@@ -366,9 +405,13 @@ internal sealed class AudioEngineService : IDisposable
                 int bps = Math.Max(1, buf.WaveFormat.AverageBytesPerSecond);
                 int qMs = (int)Math.Round(buf.BufferedBytes * 1000.0 / bps);
                 long silentMs = ElapsedMs(Volatile.Read(ref _lastConsumedTs[i]), nowTs);
+                long underruns = Interlocked.Read(ref _slotUnderruns[i]);
                 string tag = _isWireless[i] ? "BT" : "Wired";
-                parts[i] = $"S{i + 1}:{tag}({qMs}ms,trims={_hardTrimCountInWindow[i]},silent={silentMs}ms)";
+                parts[i] = $"S{i + 1}:{tag}({qMs}ms,trims={_hardTrimCountInWindow[i]},underruns={underruns},silent={silentMs}ms)";
             }
+            long capSilentMs = ElapsedMs(Volatile.Read(ref _lastCapturePacketTs), nowTs);
+            int capGaps = Volatile.Read(ref _captureGapCount);
+            parts[SlotCount] = $"Cap(gaps={capGaps},last={capSilentMs}ms)";
             return string.Join(", ", parts);
         }
     }
@@ -383,20 +426,29 @@ internal sealed class AudioEngineService : IDisposable
             3 => _slot3Stalled,
             _ => false
         };
-        return stalled || _outputs[slotIndex - 1] == null;
+        lock (_bufferLock)
+        {
+            return stalled || _outputs[slotIndex - 1] == null;
+        }
     }
 
     public string? GetActiveDeviceId(int slotIndex)
     {
         if (slotIndex < 1 || slotIndex > SlotCount) return null;
-        return _activeIds[slotIndex - 1];
+        lock (_bufferLock)
+        {
+            return _activeIds[slotIndex - 1];
+        }
     }
 
     public void SetSlotDelayValues(int d1, int d2, int d3)
     {
-        _delayMs[0] = d1;
-        _delayMs[1] = d2;
-        _delayMs[2] = d3;
+        lock (_bufferLock)
+        {
+            _delayMs[0] = d1;
+            _delayMs[1] = d2;
+            _delayMs[2] = d3;
+        }
     }
 
     private void EnqueueCleanup(Action cleanupAction)
@@ -418,7 +470,13 @@ internal sealed class AudioEngineService : IDisposable
         {
             // Do NOT call Stop() before DisposeAsync(): WasapiPlayer.DisposeAsync() only joins
             // PlayThread before tearing down AudioClient/events while playbackState != Stopped.
-            if (!player.DisposeAsync().AsTask().Wait(1200))
+            // Run on ThreadPool when a SynchronizationContext is active because WasapiPlayer.DisposeAsync
+            // awaits Task.Run(...) without ConfigureAwait(false), which otherwise deadlocks the UI thread.
+            Task disposeTask = SynchronizationContext.Current != null
+                ? Task.Run(() => player.DisposeAsync().AsTask())
+                : player.DisposeAsync().AsTask();
+
+            if (!disposeTask.Wait(1200))
             {
                 try { player.Stop(); } catch { }
                 try { player.Dispose(); } catch { }
@@ -458,17 +516,23 @@ internal sealed class AudioEngineService : IDisposable
     private static MMDevice? OpenFreshActiveDevice(string? deviceId)
     {
         if (string.IsNullOrEmpty(deviceId)) return null;
+        MMDevice? dev = null;
         try
         {
             using var enumerator = new MMDeviceEnumerator();
-            var dev = enumerator.GetDevice(deviceId);
+            dev = enumerator.GetDevice(deviceId);
             if (dev != null && dev.State == DeviceState.Active)
             {
-                return dev;
+                var activeDev = dev;
+                dev = null;
+                return activeDev;
             }
-            dev?.Dispose();
         }
         catch { }
+        finally
+        {
+            try { dev?.Dispose(); } catch { }
+        }
         return null;
     }
 
@@ -480,10 +544,7 @@ internal sealed class AudioEngineService : IDisposable
     {
         AppLogger.Log("[AudioEngine] StartStreamingAsync requested.");
 
-        // Wait for any active calibration WASAPI players to finish closing before opening streaming outputs
-        await StopCalibrationAudioAsync();
-
-        // Snapshot device IDs and configs up-front so concurrent UI refreshes cannot dispose COM pointers across awaits
+        // Snapshot device IDs and configs BEFORE any await so UI teardown cannot dispose COM pointers across awaits
         string? id1 = dev1?.ID;
         string? id2 = dev2?.ID;
         string? id3 = dev3?.ID;
@@ -496,11 +557,27 @@ internal sealed class AudioEngineService : IDisposable
         bool w1 = dev1 != null && IsWirelessDevice(dev1);
         bool w2 = dev2 != null && IsWirelessDevice(dev2);
         bool w3 = dev3 != null && IsWirelessDevice(dev3);
-        var wirelessIds = new[] { dev1, dev2, dev3 }
-            .Where(d => d != null && IsWirelessDevice(d))
-            .Select(d => d!.ID)
+        var wirelessIds = new[] { (id: id1, wireless: w1), (id: id2, wireless: w2), (id: id3, wireless: w3) }
+            .Where(x => !string.IsNullOrEmpty(x.id) && x.wireless)
+            .Select(x => x.id!)
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToArray();
+
+        // Wait for any active calibration WASAPI players to finish closing before opening streaming outputs
+        await StopCalibrationAudioAsync();
+        if (_isClosing) return;
+
+        // Wait for any prior stream initialization and background cleanup BEFORE resetting stream telemetry
+        var priorInit = Volatile.Read(ref _initTask);
+        if (priorInit != null && !priorInit.IsCompleted)
+        {
+            _stopRequested = true;
+            Interlocked.Increment(ref _streamGeneration);
+            try { await priorInit.WaitAsync(TimeSpan.FromMilliseconds(2000)); } catch { }
+        }
+        onStatus?.Invoke("Status: Preparing audio engine...");
+        await WaitForPendingCleanupAsync();
+        if (_isClosing) return;
 
         _stopRequested = false;
         _isInitializingStream = true;
@@ -510,9 +587,11 @@ internal sealed class AudioEngineService : IDisposable
 
         try
         {
-            onStatus?.Invoke("Status: Preparing audio engine...");
-            await WaitForPendingCleanupAsync();
-            if (_isClosing || _stopRequested) { StopStreaming(); return; }
+            if (_isClosing || _stopRequested || currentGen != Volatile.Read(ref _streamGeneration))
+            {
+                StopStreaming();
+                return;
+            }
 
             // 1. Mute default PC speaker to prevent local room echo (journaled for crash recovery)
             try
@@ -521,17 +600,22 @@ internal sealed class AudioEngineService : IDisposable
                 var defaultDev = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
                 lock (_defaultDeviceLock)
                 {
-                    if (_isClosing || _stopRequested)
+                    if (_isClosing || _stopRequested || currentGen != Volatile.Read(ref _streamGeneration))
                     {
                         try { defaultDev?.Dispose(); } catch { }
+                        StopStreaming();
                         return;
                     }
-                    try { _defaultRenderDevice?.Dispose(); } catch { }
+                    if (_defaultRenderDevice != null)
+                    {
+                        try { _defaultRenderDevice.AudioEndpointVolume.OnVolumeNotification -= OnSystemVolumeNotification; } catch { }
+                        try { _defaultRenderDevice.Dispose(); } catch { }
+                    }
                     _defaultRenderDevice = defaultDev;
                     if (_defaultRenderDevice != null)
                     {
                         _originalSpeakerMuteState = _defaultRenderDevice.AudioEndpointVolume.Mute;
-                        _cachedSysVol = _defaultRenderDevice.AudioEndpointVolume.MasterVolumeLevelScalar;
+                        Volatile.Write(ref _cachedSysVol, _defaultRenderDevice.AudioEndpointVolume.MasterVolumeLevelScalar);
                         _journal.RecordSpeakerMute(_defaultRenderDevice.ID, _originalSpeakerMuteState);
                         _defaultRenderDevice.AudioEndpointVolume.Mute = muteDefaultSpeaker;
                         _defaultRenderDevice.AudioEndpointVolume.OnVolumeNotification += OnSystemVolumeNotification;
@@ -540,7 +624,7 @@ internal sealed class AudioEngineService : IDisposable
             }
             catch
             {
-                _cachedSysVol = 1.0f;
+                Volatile.Write(ref _cachedSysVol, 1.0f);
             }
 
             if (wirelessIds.Length > 0)
@@ -552,33 +636,72 @@ internal sealed class AudioEngineService : IDisposable
             // so AudioClient/MMDevice COM objects are never bound to the UI STA SynchronizationContext.
             var initTask = Task.Run(async () =>
             {
-                await ExecuteBluetoothHardwareHandshakeAsync(wirelessIds);
-                if (_isClosing || _stopRequested) return;
+                bool IsAborted() => _isClosing || _stopRequested || currentGen != Volatile.Read(ref _streamGeneration);
+
+                await ExecuteBluetoothHardwareHandshakeAsync(wirelessIds).ConfigureAwait(false);
+                if (IsAborted()) return;
 
                 onStatus?.Invoke("Status: Initializing native streams...");
-                _activeIds[0] = id1;
-                _activeIds[1] = id2;
-                _activeIds[2] = id3;
-                InitializeEndpointNotificationClient();
+                lock (_bufferLock)
+                {
+                    _activeIds[0] = id1;
+                    _activeIds[1] = id2;
+                    _activeIds[2] = id3;
+                }
+                InitializeEndpointNotificationClient(currentGen);
+                if (IsAborted()) return;
 
-                // 2. Native Windows 11 Process Loopback (fallback to standard loopback on older Windows)
+                // 2. Native Windows 11 Process Loopback (fallback to explicit-device loopback so MMDevice is owned/disposed)
                 uint currentPid = (uint)Environment.ProcessId;
+                WasapiRecorder? localCapture = null;
+                MMDevice? localFallbackDev = null;
                 try
                 {
-                    _capture = await new WasapiRecorderBuilder()
+                    var builder = new WasapiRecorderBuilder()
                         .WithProcessLoopback(currentPid, ProcessLoopbackMode.ExcludeTargetProcessTree)
-                        .WithFormat(WaveFormat.CreateIeeeFloatWaveFormat(48000, 2))
-                        .BuildAsync();
+                        .WithFormat(WaveFormat.CreateIeeeFloatWaveFormat(48000, 2));
+                    if (!DisableMmcssPriority)
+                    {
+                        builder = builder.WithMmcssThreadPriority("Pro Audio");
+                    }
+                    localCapture = await builder.BuildAsync().ConfigureAwait(false);
                 }
                 catch
                 {
-                    _capture = new WasapiRecorderBuilder()
-                        .WithLoopbackCapture()
-                        .WithFormat(WaveFormat.CreateIeeeFloatWaveFormat(48000, 2))
-                        .Build();
+                    using var capEnum = new MMDeviceEnumerator();
+                    localFallbackDev = capEnum.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
+                    try
+                    {
+                        var fallbackBuilder = new WasapiRecorderBuilder()
+                            .WithDevice(localFallbackDev)
+                            .WithLoopbackCapture()
+                            .WithFormat(WaveFormat.CreateIeeeFloatWaveFormat(48000, 2));
+                        if (!DisableMmcssPriority)
+                        {
+                            fallbackBuilder = fallbackBuilder.WithMmcssThreadPriority("Pro Audio");
+                        }
+                        localCapture = fallbackBuilder.Build();
+                    }
+                    catch
+                    {
+                        try { localFallbackDev.Dispose(); } catch { }
+                        throw;
+                    }
                 }
 
-                if (_isClosing || _stopRequested) return;
+                lock (_captureLifecycleLock)
+                {
+                    if (IsAborted())
+                    {
+                        try { localCapture.Dispose(); } catch { }
+                        try { localFallbackDev?.Dispose(); } catch { }
+                        return;
+                    }
+                    _capture = localCapture;
+                    _captureFallbackDevice = localFallbackDev;
+                }
+
+                if (IsAborted()) return;
 
                 _isSlot1UserPaused = _isSlot2UserPaused = _isSlot3UserPaused = false;
 
@@ -589,7 +712,7 @@ internal sealed class AudioEngineService : IDisposable
 
                 if (!anyStarted)
                 {
-                    if (_isClosing || _stopRequested) return;
+                    if (IsAborted()) return;
                     throw new InvalidOperationException("Failed to initialize playback on any selected audio output device.");
                 }
 
@@ -603,7 +726,7 @@ internal sealed class AudioEngineService : IDisposable
                 byte[] transferBuffer = new byte[8192];
                 UpdateMaxBacklogLimits();
 
-                _captureDataHandler = (buffer, flags, devicePosition, qpcPosition) =>
+                CaptureDataAvailableHandler handler = (buffer, flags, devicePosition, qpcPosition) =>
                 {
                     try
                     {
@@ -614,13 +737,35 @@ internal sealed class AudioEngineService : IDisposable
                             transferBuffer = new byte[buffer.Length];
                         }
 
-                        if ((flags & AudioClientBufferFlags.Silent) != 0)
+                        bool silentFlag = (flags & AudioClientBufferFlags.Silent) != 0;
+                        if (silentFlag)
                         {
                             Array.Clear(transferBuffer, 0, buffer.Length);
                         }
                         else
                         {
                             buffer.CopyTo(transferBuffer);
+                        }
+
+                        long nowPacketTs = Stopwatch.GetTimestamp();
+                        long prevPacketTs = Interlocked.Exchange(ref _lastCapturePacketTs, nowPacketTs);
+                        bool isQuiet = silentFlag || IsQuietFloatFrame(transferBuffer, buffer.Length);
+                        if (!isQuiet)
+                        {
+                            Volatile.Write(ref _lastCaptureNonSilentTs, nowPacketTs);
+                            if (prevPacketTs > 0 && ElapsedMs(Volatile.Read(ref _streamCaptureStartTs), nowPacketTs) >= 1500)
+                            {
+                                long packetGapMs = ElapsedMs(prevPacketTs, nowPacketTs);
+                                if (packetGapMs >= 450 && packetGapMs <= 10000)
+                                {
+                                    Interlocked.Increment(ref _captureGapCount);
+                                    if (ElapsedMs(Volatile.Read(ref _lastCaptureGapLogTs), nowPacketTs) >= 3000)
+                                    {
+                                        Volatile.Write(ref _lastCaptureGapLogTs, nowPacketTs);
+                                        ThreadPool.QueueUserWorkItem(static msg => AppLogger.Log((string)msg!), $"[AudioEngine] Capture DataAvailable stalled {packetGapMs} ms during active playback.");
+                                    }
+                                }
+                            }
                         }
 
                         int autoPauseSlot = 0;
@@ -643,9 +788,45 @@ internal sealed class AudioEngineService : IDisposable
                         Debug.WriteLine($"[AudioCapture Error] {ex.Message}");
                     }
                 };
-                _capture.DataAvailable += _captureDataHandler;
 
-                if (_isClosing || _stopRequested) return;
+                EventHandler<StoppedEventArgs> capStoppedHandler = (_, e) =>
+                {
+                    bool shouldRecover;
+                    lock (_captureLifecycleLock)
+                    {
+                        shouldRecover = !_isClosing && !_stopRequested && _isStreaming && ReferenceEquals(_capture, localCapture);
+                    }
+                    if (!shouldRecover) return;
+
+                    if (e.Exception != null)
+                    {
+                        AppLogger.LogError("AudioCapture RecordingStopped unexpectedly", e.Exception);
+                    }
+                    else
+                    {
+                        AppLogger.Log("[AudioEngine] AudioCapture RecordingStopped unexpectedly (scheduling recovery).");
+                    }
+
+                    if (Interlocked.Increment(ref _captureRecoveryAttempts) <= 2)
+                    {
+                        CaptureRecoveryNeeded?.Invoke();
+                    }
+                };
+
+                lock (_captureLifecycleLock)
+                {
+                    if (IsAborted() || !ReferenceEquals(_capture, localCapture)) return;
+                    long capStartTs = Stopwatch.GetTimestamp();
+                    Volatile.Write(ref _streamCaptureStartTs, capStartTs);
+                    Volatile.Write(ref _lastCapturePacketTs, capStartTs);
+                    Volatile.Write(ref _lastCaptureNonSilentTs, 0);
+                    _captureDataHandler = handler;
+                    _captureStoppedHandler = capStoppedHandler;
+                    localCapture.DataAvailable += handler;
+                    localCapture.RecordingStopped += capStoppedHandler;
+                }
+
+                if (IsAborted()) return;
 
                 // Start capture and launch all prepared WASAPI players simultaneously so all endpoints lock phase
                 WasapiPlayer?[] readyPlayers = new WasapiPlayer?[SlotCount];
@@ -662,12 +843,26 @@ internal sealed class AudioEngineService : IDisposable
                     }
                 }
 
-                _capture.StartRecording();
+                lock (_captureLifecycleLock)
+                {
+                    if (IsAborted() || !ReferenceEquals(_capture, localCapture)) return;
+                    localCapture.StartRecording();
+                }
+
                 for (int i = 0; i < SlotCount; i++)
                 {
                     var p = readyPlayers[i];
-                    if (p != null && !_isClosing && !_stopRequested)
+                    if (p == null) continue;
+                    lock (_slotOpLocks[i])
                     {
+                        if (IsAborted()) break;
+                        bool isActivePlayer;
+                        lock (_bufferLock)
+                        {
+                            isActivePlayer = ReferenceEquals(_outputs[i], p);
+                        }
+                        if (!isActivePlayer) continue;
+
                         p.Play();
                         long playTs = Stopwatch.GetTimestamp();
                         Volatile.Write(ref _lastConsumedTs[i], playTs);
@@ -693,7 +888,7 @@ internal sealed class AudioEngineService : IDisposable
                 _ = Interlocked.CompareExchange(ref _initTask, null, initTask);
             }
 
-            if (_isClosing || _stopRequested)
+            if (_isClosing || _stopRequested || currentGen != Volatile.Read(ref _streamGeneration))
             {
                 StopStreaming();
             }
@@ -715,6 +910,7 @@ internal sealed class AudioEngineService : IDisposable
         if (buf == null || stalled || userPaused)
         {
             _softDriftTicks[idx] = 0;
+            _softDriftActive[idx] = false;
             return true;
         }
 
@@ -724,7 +920,11 @@ internal sealed class AudioEngineService : IDisposable
         }
         catch (Exception ex)
         {
-            AppLogger.LogError($"Slot {idx + 1} AddSamples", ex);
+            ThreadPool.QueueUserWorkItem(static state =>
+            {
+                var (slot, err) = ((int, Exception))state!;
+                AppLogger.LogError($"Slot {slot} AddSamples", err);
+            }, (idx + 1, ex));
             return false;
         }
 
@@ -739,11 +939,13 @@ internal sealed class AudioEngineService : IDisposable
         // Allow WasapiPlayer PlayThread to consume its initial AudioClient buffer before strict watermark enforcement
         if (nowTs < _trimGraceUntil[idx])
         {
-            int startupCap = _maxBacklogBytes[idx] + (GetWasapiLatencyMs(_isWireless[idx]) * bps / 1000) + (150 * bps / 1000);
-            if (buffered > startupCap && blockAlign > 0)
+            long startupCapLong = _maxBacklogBytes[idx]
+                + ((long)GetWasapiLatencyMs(_isWireless[idx]) * bps / 1000L)
+                + (150L * bps / 1000L);
+            if (buffered > startupCapLong && blockAlign > 0)
             {
-                int startupTarget = targetBytes + (GetWasapiLatencyMs(_isWireless[idx]) * bps / 1000);
-                int discard = buffered - startupTarget;
+                long startupTargetLong = targetBytes + ((long)GetWasapiLatencyMs(_isWireless[idx]) * bps / 1000L);
+                int discard = (int)Math.Max(0L, buffered - startupTargetLong);
                 discard -= discard % blockAlign;
                 DiscardOldestBytesLocked(buf, discard);
             }
@@ -832,7 +1034,7 @@ internal sealed class AudioEngineService : IDisposable
 
     private void RecordHardTrimLocked(int idx, long nowTs)
     {
-        _lastHardTrimTs[idx] = nowTs;
+        Volatile.Write(ref _lastHardTrimTs[idx], nowTs);
         long windowMs = ElapsedMs(_hardTrimWindowStartTs[idx], nowTs);
         if (_hardTrimWindowStartTs[idx] == 0 || windowMs > HardTrimWindowMs)
         {
@@ -855,6 +1057,23 @@ internal sealed class AudioEngineService : IDisposable
         long nowTs = Stopwatch.GetTimestamp();
         if (nowTs < _nextStallEvalTs) return;
         _nextStallEvalTs = nowTs + (long)(250 * (Stopwatch.Frequency / 1000.0));
+
+        // Synchronize rolling consumption/trim baseline across ALL active slots every HardTrimWindowMs
+        // so a healthy wired sibling never compares multi-hour totals against a 12s wireless window.
+        if (_stallEvalWindowStartTs == 0)
+        {
+            _stallEvalWindowStartTs = nowTs;
+        }
+        else if (ElapsedMs(_stallEvalWindowStartTs, nowTs) > HardTrimWindowMs)
+        {
+            _stallEvalWindowStartTs = nowTs;
+            for (int k = 0; k < SlotCount; k++)
+            {
+                _hardTrimWindowStartTs[k] = nowTs;
+                _hardTrimCountInWindow[k] = 0;
+                _windowStartConsumedSamples[k] = Volatile.Read(ref _consumedSamples[k]);
+            }
+        }
 
         int activeCount = 0;
         Span<bool> isActive = stackalloc bool[SlotCount];
@@ -948,13 +1167,33 @@ internal sealed class AudioEngineService : IDisposable
             autoPauseSlot = bestIdx + 1;
             reason = bestReason;
         }
+        else if (activeCount > 0)
+        {
+            long minActiveStallMs = long.MaxValue;
+            long maxActiveStallMs = 0;
+            for (int i = 0; i < SlotCount; i++)
+            {
+                if (!isActive[i] || nowTs < _stallDetectArmedUntil[i]) continue;
+                if (stallMs[i] < minActiveStallMs) minActiveStallMs = stallMs[i];
+                if (stallMs[i] > maxActiveStallMs) maxActiveStallMs = stallMs[i];
+            }
+            if (minActiveStallMs != long.MaxValue && minActiveStallMs >= 1500 && ElapsedMs(_lastAllSlotsStallLogTs, nowTs) >= 4000)
+            {
+                _lastAllSlotsStallLogTs = nowTs;
+                ThreadPool.QueueUserWorkItem(static msg => AppLogger.Log((string)msg!), $"[AudioEngine] All {activeCount} active outputs stalled render simultaneously ({maxActiveStallMs} ms).");
+            }
+        }
     }
 
     private void MarkAutoPausedLocked(int idx)
     {
-        Volatile.Write(ref _slotAutoPaused[idx], 1);
+        long nowTs = Stopwatch.GetTimestamp();
+        int failures = Math.Max(0, Volatile.Read(ref _autoResumeFailures[idx]));
+        int initialWaitMs = AutoResumeBackoffMs[Math.Clamp(failures, 0, AutoResumeBackoffMs.Length - 1)];
+        Volatile.Write(ref _nextAutoResumeTs[idx], nowTs + (long)(initialWaitMs * (Stopwatch.Frequency / 1000.0)));
         Volatile.Write(ref _inProbationUntil[idx], 0);
-        Volatile.Write(ref _lastAutoPauseTs[idx], Stopwatch.GetTimestamp());
+        Volatile.Write(ref _lastAutoPauseTs[idx], nowTs);
+        Volatile.Write(ref _slotAutoPaused[idx], 1);
         if (idx == 0) _slot1Stalled = true;
         else if (idx == 1) _slot2Stalled = true;
         else _slot3Stalled = true;
@@ -968,39 +1207,53 @@ internal sealed class AudioEngineService : IDisposable
         (int delayMs, float volFactor, bool isHardwareBound) cfg2,
         (int delayMs, float volFactor, bool isHardwareBound) cfg3)
     {
-        Array.Clear(_recoveryAttempts, 0, _recoveryAttempts.Length);
-        Array.Clear(_slotAutoPaused, 0, _slotAutoPaused.Length);
-        Array.Clear(_autoPauseWorkQueued, 0, _autoPauseWorkQueued.Length);
-        Array.Clear(_autoResumeFailures, 0, _autoResumeFailures.Length);
-        Array.Clear(_nextAutoResumeTs, 0, _nextAutoResumeTs.Length);
-        Array.Clear(_lastAutoPauseTs, 0, _lastAutoPauseTs.Length);
-        Array.Clear(_inProbationUntil, 0, _inProbationUntil.Length);
-        Array.Clear(_hardTrimCountInWindow, 0, _hardTrimCountInWindow.Length);
-        Array.Clear(_hardTrimWindowStartTs, 0, _hardTrimWindowStartTs.Length);
-        Array.Clear(_lastHardTrimTs, 0, _lastHardTrimTs.Length);
-        Array.Clear(_lastStopTs, 0, _lastStopTs.Length);
-        Array.Clear(_lastConsumedTs, 0, _lastConsumedTs.Length);
-        Array.Clear(_consumedSamples, 0, _consumedSamples.Length);
-        Array.Clear(_windowStartConsumedSamples, 0, _windowStartConsumedSamples.Length);
-        Array.Clear(_outputSamplesPerSec, 0, _outputSamplesPerSec.Length);
-        Array.Clear(_stallDetectArmedUntil, 0, _stallDetectArmedUntil.Length);
-        _nextStallEvalTs = 0;
+        lock (_bufferLock)
+        {
+            for (int i = 0; i < SlotCount; i++)
+            {
+                Interlocked.Exchange(ref _recoveryAttempts[i], 0);
+                Volatile.Write(ref _slotAutoPaused[i], 0);
+                Volatile.Write(ref _autoPauseWorkQueued[i], 0);
+                Volatile.Write(ref _autoResumeFailures[i], 0);
+                Volatile.Write(ref _nextAutoResumeTs[i], 0);
+                Volatile.Write(ref _lastAutoPauseTs[i], 0);
+                Volatile.Write(ref _inProbationUntil[i], 0);
+                _hardTrimCountInWindow[i] = 0;
+                _hardTrimWindowStartTs[i] = 0;
+                Volatile.Write(ref _lastHardTrimTs[i], 0);
+                Interlocked.Exchange(ref _lastStopTs[i], 0);
+                Volatile.Write(ref _lastConsumedTs[i], 0);
+                Interlocked.Exchange(ref _consumedSamples[i], 0);
+                Interlocked.Exchange(ref _slotUnderruns[i], 0);
+                _windowStartConsumedSamples[i] = 0;
+                _outputSamplesPerSec[i] = 0;
+                _stallDetectArmedUntil[i] = 0;
+            }
+            _nextStallEvalTs = 0;
+            _stallEvalWindowStartTs = 0;
+            _lastAllSlotsStallLogTs = 0;
+            Volatile.Write(ref _streamCaptureStartTs, 0);
+            Volatile.Write(ref _lastCapturePacketTs, 0);
+            Volatile.Write(ref _lastCaptureNonSilentTs, 0);
+            Volatile.Write(ref _lastCaptureGapLogTs, 0);
+            Volatile.Write(ref _captureGapCount, 0);
 
-        _configuredDeviceIds[0] = id1;
-        _configuredDeviceIds[1] = id2;
-        _configuredDeviceIds[2] = id3;
-        _configuredDeviceNames[0] = name1;
-        _configuredDeviceNames[1] = name2;
-        _configuredDeviceNames[2] = name3;
-        _isWireless[0] = w1;
-        _isWireless[1] = w2;
-        _isWireless[2] = w3;
-        _slotVolFactors[0] = id1 != null ? cfg1.volFactor : 1.0f;
-        _slotVolFactors[1] = id2 != null ? cfg2.volFactor : 1.0f;
-        _slotVolFactors[2] = id3 != null ? cfg3.volFactor : 1.0f;
-        _slotHardwareBound[0] = id1 != null && cfg1.isHardwareBound;
-        _slotHardwareBound[1] = id2 != null && cfg2.isHardwareBound;
-        _slotHardwareBound[2] = id3 != null && cfg3.isHardwareBound;
+            _configuredDeviceIds[0] = id1;
+            _configuredDeviceIds[1] = id2;
+            _configuredDeviceIds[2] = id3;
+            _configuredDeviceNames[0] = name1;
+            _configuredDeviceNames[1] = name2;
+            _configuredDeviceNames[2] = name3;
+            _isWireless[0] = w1;
+            _isWireless[1] = w2;
+            _isWireless[2] = w3;
+            _slotVolFactors[0] = id1 != null ? cfg1.volFactor : 1.0f;
+            _slotVolFactors[1] = id2 != null ? cfg2.volFactor : 1.0f;
+            _slotVolFactors[2] = id3 != null ? cfg3.volFactor : 1.0f;
+            _slotHardwareBound[0] = id1 != null && cfg1.isHardwareBound;
+            _slotHardwareBound[1] = id2 != null && cfg2.isHardwareBound;
+            _slotHardwareBound[2] = id3 != null && cfg3.isHardwareBound;
+        }
     }
 
     private int DiscardOldestBytesLocked(BufferedWaveProvider buf, int bytesToDiscard)
@@ -1065,13 +1318,25 @@ internal sealed class AudioEngineService : IDisposable
         }
         _journal.ClearSpeakerMute();
 
-        var cap = _capture;
-        var capHandler = _captureDataHandler;
-        _capture = null;
-        _captureDataHandler = null;
-        if (cap != null && capHandler != null)
+        WasapiRecorder? cap;
+        MMDevice? fallbackCapDev;
+        CaptureDataAvailableHandler? capHandler;
+        EventHandler<StoppedEventArgs>? capStoppedHandler;
+        lock (_captureLifecycleLock)
         {
-            try { cap.DataAvailable -= capHandler; } catch { }
+            cap = _capture;
+            fallbackCapDev = _captureFallbackDevice;
+            capHandler = _captureDataHandler;
+            capStoppedHandler = _captureStoppedHandler;
+            _capture = null;
+            _captureFallbackDevice = null;
+            _captureDataHandler = null;
+            _captureStoppedHandler = null;
+        }
+        if (cap != null)
+        {
+            if (capHandler != null) { try { cap.DataAvailable -= capHandler; } catch { } }
+            if (capStoppedHandler != null) { try { cap.RecordingStopped -= capStoppedHandler; } catch { } }
         }
 
         var playersToDispose = new WasapiPlayer?[SlotCount];
@@ -1080,6 +1345,7 @@ internal sealed class AudioEngineService : IDisposable
         {
             for (int i = 0; i < SlotCount; i++)
             {
+                _slotGenerations[i]++;
                 var p = _outputs[i];
                 var handler = _playbackStoppedHandlers[i];
                 if (p != null && handler != null)
@@ -1102,29 +1368,36 @@ internal sealed class AudioEngineService : IDisposable
                 _softDriftTicks[i] = 0;
                 _softDriftActive[i] = false;
                 _trimGraceUntil[i] = 0;
+                Volatile.Write(ref _slotAutoPaused[i], 0);
+                Volatile.Write(ref _autoPauseWorkQueued[i], 0);
+                Volatile.Write(ref _autoResumeFailures[i], 0);
+                Volatile.Write(ref _nextAutoResumeTs[i], 0);
+                Volatile.Write(ref _inProbationUntil[i], 0);
+                _configuredDeviceIds[i] = null;
+                _configuredDeviceNames[i] = null;
+                Interlocked.Exchange(ref _recoveryAttempts[i], 0);
             }
         }
 
         _slot1Stalled = _slot2Stalled = _slot3Stalled = false;
         _isSlot1UserPaused = _isSlot2UserPaused = _isSlot3UserPaused = false;
-        Array.Clear(_slotAutoPaused, 0, _slotAutoPaused.Length);
-        Array.Clear(_autoPauseWorkQueued, 0, _autoPauseWorkQueued.Length);
-        Array.Clear(_autoResumeFailures, 0, _autoResumeFailures.Length);
-        Array.Clear(_nextAutoResumeTs, 0, _nextAutoResumeTs.Length);
-        Array.Clear(_inProbationUntil, 0, _inProbationUntil.Length);
-        Array.Clear(_configuredDeviceIds, 0, _configuredDeviceIds.Length);
-        Array.Clear(_configuredDeviceNames, 0, _configuredDeviceNames.Length);
-        Array.Clear(_recoveryAttempts, 0, _recoveryAttempts.Length);
         CancelAutoResumeLoop();
 
-        var oldNotifClient = _notifClient;
-        var oldNotifEnum = _notifEnumerator;
-        var stateHandler = _deviceStateChangedHandler;
-        var addedHandler = _deviceAddedHandler;
-        _notifClient = null;
-        _notifEnumerator = null;
-        _deviceStateChangedHandler = null;
-        _deviceAddedHandler = null;
+        MMDeviceNotificationClient? oldNotifClient;
+        MMDeviceEnumerator? oldNotifEnum;
+        EventHandler<DeviceStateChangedEventArgs>? stateHandler;
+        EventHandler<DeviceNotificationEventArgs>? addedHandler;
+        lock (_captureLifecycleLock)
+        {
+            oldNotifClient = _notifClient;
+            oldNotifEnum = _notifEnumerator;
+            stateHandler = _deviceStateChangedHandler;
+            addedHandler = _deviceAddedHandler;
+            _notifClient = null;
+            _notifEnumerator = null;
+            _deviceStateChangedHandler = null;
+            _deviceAddedHandler = null;
+        }
         if (oldNotifClient != null)
         {
             if (stateHandler != null) { try { oldNotifClient.DeviceStateChanged -= stateHandler; } catch { } }
@@ -1147,6 +1420,10 @@ internal sealed class AudioEngineService : IDisposable
                 try { cap.StopRecording(); } catch { }
                 try { cap.Dispose(); } catch { }
             }
+            if (fallbackCapDev != null)
+            {
+                try { fallbackCapDev.Dispose(); } catch { }
+            }
             for (int i = 0; i < SlotCount; i++)
             {
                 DisposePlayerCleanly(playersToDispose[i]);
@@ -1160,194 +1437,231 @@ internal sealed class AudioEngineService : IDisposable
         });
     }
 
-    public bool StartSlotPlayback(int slotIndex, MMDevice dev, int delayMs, float volumeFactor, bool isHardwareBound)
+    public bool StartSlotPlayback(int slotIndex, MMDevice dev, int delayMs, float volumeFactor, bool isHardwareBound, bool isUserResume = false)
     {
         if (dev == null) return false;
-        return StartSlotPlaybackById(slotIndex, dev.ID, delayMs, volumeFactor, isHardwareBound);
+        return StartSlotPlaybackById(slotIndex, dev.ID, delayMs, volumeFactor, isHardwareBound, startPlayback: true, isUserResume: isUserResume);
     }
 
-    private bool StartSlotPlaybackById(int slotIndex, string deviceId, int delayMs, float volumeFactor, bool isHardwareBound, bool startPlayback = true)
+    private bool StartSlotPlaybackById(
+        int slotIndex,
+        string deviceId,
+        int delayMs,
+        float volumeFactor,
+        bool isHardwareBound,
+        bool startPlayback = true,
+        bool isUserResume = false)
     {
-        var cap = _capture;
+        var cap = Volatile.Read(ref _capture);
         var capFormat = cap?.WaveFormat;
         if (capFormat == null || _isClosing || !_isStreaming || _stopRequested || slotIndex < 1 || slotIndex > SlotCount) return false;
 
         int idx = slotIndex - 1;
-        bool wasAutoPaused = Volatile.Read(ref _slotAutoPaused[idx]) != 0;
-        MMDevice? ownedDev = null;
-        WasapiPlayer? player = null;
-        EventHandler<StoppedEventArgs>? stoppedHandler = null;
-        try
+        lock (_slotOpLocks[idx])
         {
-            KillStreamSlot(slotIndex);
             if (_isClosing || !_isStreaming || _stopRequested) return false;
+            if (!isUserResume && IsSlotUserPaused(slotIndex)) return false;
 
-            ownedDev = OpenFreshActiveDevice(deviceId);
-            if (ownedDev == null)
+            bool wasAutoPaused = Volatile.Read(ref _slotAutoPaused[idx]) != 0;
+            MMDevice? ownedDev = null;
+            try
             {
-                AppLogger.Log($"[Slot {slotIndex}] Device '{deviceId}' is not active.");
-                return false;
-            }
+                KillStreamSlotCore(slotIndex, incrementGeneration: false);
+                if (_isClosing || !_isStreaming || _stopRequested) return false;
+                if (!isUserResume && IsSlotUserPaused(slotIndex)) return false;
 
-            var newBuf = new BufferedWaveProvider(capFormat, TimeSpan.FromSeconds(2))
-            {
-                DiscardOnBufferOverflow = true
-            };
-
-            bool isWireless = IsWirelessDevice(ownedDev);
-            _isWireless[idx] = isWireless;
-            _delayMs[idx] = Math.Max(0, delayMs);
-            _configuredDeviceIds[idx] = ownedDev.ID;
-            _configuredDeviceNames[idx] = SafeFriendlyName(ownedDev);
-            _slotVolFactors[idx] = volumeFactor;
-            _slotHardwareBound[idx] = isHardwareBound;
-
-            int latency = GetWasapiLatencyMs(isWireless);
-            int targetQueueMs = startPlayback
-                ? GetAlignedTargetQueueMs(idx, isWireless)
-                : GetTargetQueueMs(isWireless);
-            int initialPrefillMs = latency + targetQueueMs;
-
-            long prefillBytes = (long)initialPrefillMs * capFormat.AverageBytesPerSecond / 1000;
-            prefillBytes -= (prefillBytes % capFormat.BlockAlign);
-            if (prefillBytes > 0)
-            {
-                WriteSilencePadding(newBuf, prefillBytes);
-            }
-
-            var sampleChannel = new SampleChannel(newBuf, true)
-            {
-                Volume = _cachedSysVol * (isHardwareBound ? 1.0f : volumeFactor)
-            };
-
-            var delayLine = new SampleDelayLine(sampleChannel, Math.Max(0, delayMs));
-
-            ISampleProvider prov = delayLine;
-            int targetRate = GetDeviceMixFormat(ownedDev).SampleRate;
-            if (prov.WaveFormat.SampleRate != targetRate)
-            {
-                prov = new WdlResamplingSampleProvider(prov, targetRate);
-            }
-
-            _outputSamplesPerSec[idx] = Math.Max(1, prov.WaveFormat.SampleRate * prov.WaveFormat.Channels);
-            prov = new SlotConsumeTracker(prov, this, idx);
-
-            player = CreateWasapiPlayer(ownedDev, prov, latency, isWireless, startPlayback: false);
-
-            stoppedHandler = (s, e) =>
-            {
-                if (_isClosing || _stopRequested || !_isStreaming || !ReferenceEquals(_outputs[idx], player)) return;
-
-                if (slotIndex == 1) _slot1Stalled = true;
-                else if (slotIndex == 2) _slot2Stalled = true;
-                else _slot3Stalled = true;
-
-                AppLogger.Log(e.Exception != null
-                    ? $"[Slot {slotIndex}] PlaybackStopped with error: {e.Exception.Message}"
-                    : $"[Slot {slotIndex}] PlaybackStopped unexpectedly (scheduling recovery).");
-                if (e.Exception != null)
+                ownedDev = OpenFreshActiveDevice(deviceId);
+                if (ownedDev == null)
                 {
-                    AppLogger.LogError($"Slot {slotIndex} PlaybackStopped", e.Exception);
+                    AppLogger.Log($"[Slot {slotIndex}] Device '{deviceId}' is not active.");
+                    return false;
                 }
 
-                if (isWireless && AutoIsolateStalledWireless)
+                WasapiPlayer? player = null;
+                EventHandler<StoppedEventArgs>? stoppedHandler = null;
+                try
                 {
-                    long nowStop = Stopwatch.GetTimestamp();
-                    long prevStop = Interlocked.Exchange(ref _lastStopTs[idx], nowStop);
-                    bool inProb = nowStop <= Volatile.Read(ref _inProbationUntil[idx]);
-                    if (inProb || (prevStop > 0 && ElapsedMs(prevStop, nowStop) <= 25000))
+
+                var newBuf = new BufferedWaveProvider(capFormat, TimeSpan.FromSeconds(2))
+                {
+                    DiscardOnBufferOverflow = true
+                };
+
+                bool isWireless = IsWirelessDevice(ownedDev);
+                string friendlyName = SafeFriendlyName(ownedDev);
+                string ownedId = ownedDev.ID;
+
+                int latency = GetWasapiLatencyMs(isWireless);
+                int targetQueueMs = startPlayback
+                    ? GetAlignedTargetQueueMs(idx, isWireless)
+                    : GetTargetQueueMs(isWireless);
+                int initialPrefillMs = latency + targetQueueMs + (isWireless ? 10 : 5);
+
+                long prefillBytes = (long)initialPrefillMs * capFormat.AverageBytesPerSecond / 1000;
+                prefillBytes -= (prefillBytes % capFormat.BlockAlign);
+                if (prefillBytes > 0)
+                {
+                    WriteSilencePadding(newBuf, prefillBytes);
+                }
+
+                var sampleChannel = new SampleChannel(newBuf, true)
+                {
+                    Volume = Volatile.Read(ref _cachedSysVol) * (isHardwareBound ? 1.0f : volumeFactor)
+                };
+
+                var delayLine = new SampleDelayLine(sampleChannel, Math.Max(0, delayMs));
+
+                ISampleProvider prov = delayLine;
+                int targetRate = GetDeviceMixFormat(ownedDev).SampleRate;
+                if (prov.WaveFormat.SampleRate != targetRate)
+                {
+                    prov = new WdlResamplingSampleProvider(prov, targetRate);
+                }
+
+                int outputSamplesPerSec = Math.Max(1, prov.WaveFormat.SampleRate * prov.WaveFormat.Channels);
+                prov = new SlotConsumeTracker(prov, newBuf, this, idx);
+
+                player = CreateWasapiPlayer(ownedDev, prov, latency, isWireless, startPlayback: false);
+
+                stoppedHandler = (s, e) =>
+                {
+                    long firedSlotGen;
+                    lock (_bufferLock)
                     {
-                        string reason = e.Exception != null
-                            ? $"Bluetooth error ({e.Exception.Message})"
-                            : "Bluetooth link lost";
-                        TriggerAsyncAutoPause(slotIndex, reason, bumpFailureBackoff: true);
-                        return;
+                        if (_isClosing || _stopRequested || !_isStreaming || !ReferenceEquals(_outputs[idx], player)) return;
+                        firedSlotGen = _slotGenerations[idx];
+                        if (slotIndex == 1) _slot1Stalled = true;
+                        else if (slotIndex == 2) _slot2Stalled = true;
+                        else _slot3Stalled = true;
+                    }
+
+                    AppLogger.Log(e.Exception != null
+                        ? $"[Slot {slotIndex}] PlaybackStopped with error: {e.Exception.Message}"
+                        : $"[Slot {slotIndex}] PlaybackStopped unexpectedly (scheduling recovery).");
+                    if (e.Exception != null)
+                    {
+                        AppLogger.LogError($"Slot {slotIndex} PlaybackStopped", e.Exception);
+                    }
+
+                    if (isWireless && AutoIsolateStalledWireless)
+                    {
+                        long nowStop = Stopwatch.GetTimestamp();
+                        long prevStop = Interlocked.Exchange(ref _lastStopTs[idx], nowStop);
+                        bool inProb = nowStop <= Volatile.Read(ref _inProbationUntil[idx]);
+                        if (inProb || (prevStop > 0 && ElapsedMs(prevStop, nowStop) <= 25000))
+                        {
+                            string reason = e.Exception != null
+                                ? $"Bluetooth error ({e.Exception.Message})"
+                                : "Bluetooth link lost";
+                            TriggerAsyncAutoPause(slotIndex, reason, bumpFailureBackoff: true, expectedSlotGen: firedSlotGen);
+                            return;
+                        }
+                    }
+
+                    ScheduleSlotRecovery(slotIndex, firedSlotGen);
+                };
+                player.PlaybackStopped += stoppedHandler;
+
+                lock (_bufferLock)
+                {
+                    if (_isClosing || !_isStreaming || _stopRequested || (!isUserResume && IsSlotUserPaused(slotIndex)))
+                    {
+                        throw new OperationCanceledException("Stream stopped or slot paused while opening output slot.");
+                    }
+
+                    _isWireless[idx] = isWireless;
+                    _delayMs[idx] = Math.Max(0, delayMs);
+                    _configuredDeviceIds[idx] = ownedId;
+                    _configuredDeviceNames[idx] = friendlyName;
+                    _slotVolFactors[idx] = volumeFactor;
+                    _slotHardwareBound[idx] = isHardwareBound;
+                    _outputSamplesPerSec[idx] = outputSamplesPerSec;
+                    UpdateSlotBacklogLimitsLocked(idx, capFormat);
+
+                    long openTs = Stopwatch.GetTimestamp();
+                    _slotGenerations[idx]++;
+                    _buffers[idx] = newBuf;
+                    _sampleChannels[idx] = sampleChannel;
+                    _delayLines[idx] = delayLine;
+                    _outputs[idx] = player;
+                    _slotOutputDevices[idx] = ownedDev;
+                    _playbackStoppedHandlers[idx] = stoppedHandler;
+                    _activeIds[idx] = ownedId;
+                    ownedDev = null; // Ownership transferred to _slotOutputDevices[idx]
+                    player = null;   // Ownership transferred to _outputs[idx]
+                    _softDriftTicks[idx] = 0;
+                    _softDriftActive[idx] = false;
+                    _hardTrimWindowStartTs[idx] = openTs;
+                    _hardTrimCountInWindow[idx] = 0;
+                    _windowStartConsumedSamples[idx] = Volatile.Read(ref _consumedSamples[idx]);
+                    Volatile.Write(ref _lastConsumedTs[idx], openTs);
+                    Volatile.Write(ref _slotAutoPaused[idx], 0);
+                    Volatile.Write(ref _autoPauseWorkQueued[idx], 0);
+                    Interlocked.Exchange(ref _recoveryAttempts[idx], 0);
+                    _trimGraceUntil[idx] = long.MaxValue;
+                    _stallDetectArmedUntil[idx] = long.MaxValue;
+
+                    if (slotIndex == 1) { _slot1Stalled = false; _isSlot1UserPaused = false; }
+                    else if (slotIndex == 2) { _slot2Stalled = false; _isSlot2UserPaused = false; }
+                    else { _slot3Stalled = false; _isSlot3UserPaused = false; }
+                }
+
+                var activePlayer = Volatile.Read(ref _outputs[idx])!;
+                if (startPlayback)
+                {
+                    if (_isClosing || !_isStreaming || _stopRequested)
+                    {
+                        throw new OperationCanceledException("Stream stopped before starting playback.");
+                    }
+                    activePlayer.Play();
+                    long playTs = Stopwatch.GetTimestamp();
+                    Volatile.Write(ref _lastConsumedTs[idx], playTs);
+                    lock (_bufferLock)
+                    {
+                        if (ReferenceEquals(_outputs[idx], activePlayer))
+                        {
+                            _trimGraceUntil[idx] = playTs + (long)(StartupTrimGraceMs * (Stopwatch.Frequency / 1000.0));
+                            _stallDetectArmedUntil[idx] = playTs + (long)(StallDetectArmMs * (Stopwatch.Frequency / 1000.0));
+                        }
                     }
                 }
 
-                ScheduleSlotRecovery(slotIndex);
-            };
-            player.PlaybackStopped += stoppedHandler;
-
-            UpdateSlotBacklogLimits(idx, capFormat);
-
-            lock (_bufferLock)
-            {
-                if (_isClosing || !_isStreaming || _stopRequested)
-                {
-                    // Stream was stopped while opening this device; abort cleanly so nothing leaks
-                    throw new OperationCanceledException("Stream stopped while opening output slot.");
+                    AppLogger.Log($"[Slot {slotIndex}] Started playback on '{friendlyName}' (Wireless={isWireless}, TargetRate={targetRate}Hz, Latency={latency}ms, Prefill={initialPrefillMs}ms, Delay={delayMs}ms)");
+                    return true;
                 }
-                long openTs = Stopwatch.GetTimestamp();
-                _buffers[idx] = newBuf;
-                _sampleChannels[idx] = sampleChannel;
-                _delayLines[idx] = delayLine;
-                _outputs[idx] = player;
-                _slotOutputDevices[idx] = ownedDev;
-                _playbackStoppedHandlers[idx] = stoppedHandler;
-                _activeIds[idx] = ownedDev.ID;
-                _softDriftTicks[idx] = 0;
-                _softDriftActive[idx] = false;
-                _hardTrimWindowStartTs[idx] = openTs;
-                _hardTrimCountInWindow[idx] = 0;
-                _windowStartConsumedSamples[idx] = Volatile.Read(ref _consumedSamples[idx]);
-                Volatile.Write(ref _lastConsumedTs[idx], openTs);
-                Volatile.Write(ref _slotAutoPaused[idx], 0);
-                Volatile.Write(ref _autoPauseWorkQueued[idx], 0);
-                _trimGraceUntil[idx] = startPlayback
-                    ? openTs + (long)(StartupTrimGraceMs * (Stopwatch.Frequency / 1000.0))
-                    : long.MaxValue;
-                _stallDetectArmedUntil[idx] = startPlayback
-                    ? openTs + (long)(StallDetectArmMs * (Stopwatch.Frequency / 1000.0))
-                    : long.MaxValue;
-
-                if (slotIndex == 1) { _slot1Stalled = false; _isSlot1UserPaused = false; }
-                else if (slotIndex == 2) { _slot2Stalled = false; _isSlot2UserPaused = false; }
-                else { _slot3Stalled = false; _isSlot3UserPaused = false; }
-            }
-
-            if (startPlayback)
-            {
-                player.Play();
-                long playTs = Stopwatch.GetTimestamp();
-                Volatile.Write(ref _lastConsumedTs[idx], playTs);
-            }
-
-            AppLogger.Log($"[Slot {slotIndex}] Started playback on '{SafeFriendlyName(ownedDev)}' (Wireless={isWireless}, TargetRate={targetRate}Hz, Latency={latency}ms, Prefill={initialPrefillMs}ms, Delay={delayMs}ms)");
-            return true;
-        }
-        catch (Exception ex)
-        {
-            if (player != null && stoppedHandler != null)
-            {
-                try { player.PlaybackStopped -= stoppedHandler; } catch { }
-            }
-            lock (_bufferLock)
-            {
-                if (ReferenceEquals(_outputs[idx], player))
+                catch (Exception ex)
                 {
-                    if (slotIndex == 1) _slot1Stalled = true;
-                    else if (slotIndex == 2) _slot2Stalled = true;
-                    else _slot3Stalled = true;
-
-                    _outputs[idx] = null;
-                    _slotOutputDevices[idx] = null;
-                    _playbackStoppedHandlers[idx] = null;
-                    _buffers[idx] = null;
-                    _sampleChannels[idx] = null;
-                    _delayLines[idx] = null;
-                    _activeIds[idx] = null;
+                    if (player != null && stoppedHandler != null)
+                    {
+                        try { player.PlaybackStopped -= stoppedHandler; } catch { }
+                    }
+                    if (wasAutoPaused && !_isClosing && !_stopRequested && _isStreaming && !IsSlotUserPaused(slotIndex))
+                    {
+                        Volatile.Write(ref _slotAutoPaused[idx], 1);
+                    }
+                    AppLogger.LogError($"StartSlotPlayback Slot {slotIndex}", ex);
+                    Debug.WriteLine($"[StartSlotPlayback Error Slot {slotIndex}] {ex.Message}");
+                    return false;
+                }
+                finally
+                {
+                    DisposePlayerCleanly(player);
                 }
             }
-            DisposePlayerCleanly(player);
-            try { ownedDev?.Dispose(); } catch { }
-            if (wasAutoPaused && !_isClosing && !_stopRequested && _isStreaming && !IsSlotUserPaused(slotIndex))
+            catch (Exception ex)
             {
-                Volatile.Write(ref _slotAutoPaused[idx], 1);
+                if (wasAutoPaused && !_isClosing && !_stopRequested && _isStreaming && !IsSlotUserPaused(slotIndex))
+                {
+                    Volatile.Write(ref _slotAutoPaused[idx], 1);
+                }
+                AppLogger.LogError($"StartSlotPlayback Slot {slotIndex}", ex);
+                Debug.WriteLine($"[StartSlotPlayback Error Slot {slotIndex}] {ex.Message}");
+                return false;
             }
-            AppLogger.LogError($"StartSlotPlayback Slot {slotIndex}", ex);
-            Debug.WriteLine($"[StartSlotPlayback Error Slot {slotIndex}] {ex.Message}");
-            return false;
+            finally
+            {
+                ownedDev?.Dispose();
+            }
         }
     }
 
@@ -1386,12 +1700,25 @@ internal sealed class AudioEngineService : IDisposable
     public void KillStreamSlot(int slotIndex)
     {
         if (slotIndex < 1 || slotIndex > SlotCount) return;
+        lock (_slotOpLocks[slotIndex - 1])
+        {
+            KillStreamSlotCore(slotIndex, incrementGeneration: true);
+        }
+    }
+
+    private void KillStreamSlotCore(int slotIndex, bool incrementGeneration)
+    {
+        if (slotIndex < 1 || slotIndex > SlotCount) return;
         int idx = slotIndex - 1;
         WasapiPlayer? oldPlayer;
         MMDevice? oldDevice;
 
         lock (_bufferLock)
         {
+            if (incrementGeneration)
+            {
+                _slotGenerations[idx]++;
+            }
             if (slotIndex == 1) _slot1Stalled = true;
             else if (slotIndex == 2) _slot2Stalled = true;
             else _slot3Stalled = true;
@@ -1432,16 +1759,19 @@ internal sealed class AudioEngineService : IDisposable
         if (slotIndex < 1 || slotIndex > SlotCount) return;
         int idx = slotIndex - 1;
 
-        if (slotIndex == 1) _isSlot1UserPaused = true;
-        else if (slotIndex == 2) _isSlot2UserPaused = true;
-        else if (slotIndex == 3) _isSlot3UserPaused = true;
+        lock (_slotOpLocks[idx])
+        {
+            if (slotIndex == 1) _isSlot1UserPaused = true;
+            else if (slotIndex == 2) _isSlot2UserPaused = true;
+            else if (slotIndex == 3) _isSlot3UserPaused = true;
 
-        Volatile.Write(ref _slotAutoPaused[idx], 0);
-        Volatile.Write(ref _autoPauseWorkQueued[idx], 0);
-        Volatile.Write(ref _inProbationUntil[idx], 0);
-        Volatile.Write(ref _autoResumeFailures[idx], 0);
+            Volatile.Write(ref _slotAutoPaused[idx], 0);
+            Volatile.Write(ref _autoPauseWorkQueued[idx], 0);
+            Volatile.Write(ref _inProbationUntil[idx], 0);
+            Volatile.Write(ref _autoResumeFailures[idx], 0);
 
-        KillStreamSlot(slotIndex);
+            KillStreamSlotCore(slotIndex, incrementGeneration: true);
+        }
         ReanchorHealthySiblings(slotIndex, "sibling pause");
         AppLogger.Log($"[User Action] Slot {slotIndex} PAUSED.");
     }
@@ -1494,78 +1824,78 @@ internal sealed class AudioEngineService : IDisposable
         int slotIndex, MMDevice? configuredDev,
         int delayMs, float volumeFactor, bool isHardwareBound)
     {
-        if (_isClosing || _stopRequested || _capture == null || !_isStreaming || configuredDev == null) return null;
+        if (_isClosing || _stopRequested || Volatile.Read(ref _capture) == null || !_isStreaming || configuredDev == null) return null;
 
         int idx = slotIndex - 1;
-        string preferredId = !string.IsNullOrEmpty(_configuredDeviceIds[idx])
-            ? _configuredDeviceIds[idx]!
+        string? configuredIdCopy;
+        lock (_bufferLock)
+        {
+            configuredIdCopy = _configuredDeviceIds[idx];
+        }
+        string preferredId = !string.IsNullOrEmpty(configuredIdCopy)
+            ? configuredIdCopy!
             : configuredDev.ID;
 
         MMDevice? liveDev = null;
         try
         {
-            using var enumerator = new MMDeviceEnumerator();
-            var candidate = enumerator.GetDevice(preferredId);
-            if (candidate != null && candidate.State == DeviceState.Active)
-            {
-                liveDev = candidate;
-            }
-            else
-            {
-                candidate?.Dispose();
-            }
-        }
-        catch { }
+            liveDev = OpenFreshActiveDevice(preferredId);
 
-        if (liveDev == null)
-        {
-            try
+            if (liveDev == null)
             {
-                using var enumerator = new MMDeviceEnumerator();
-                using var activeEndpoints = enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active);
-                for (int i = 0; i < activeEndpoints.Count; i++)
+                try
                 {
-                    var ep = activeEndpoints[i];
-                    bool matched = false;
-                    try
+                    using var enumerator = new MMDeviceEnumerator();
+                    using var activeEndpoints = enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active);
+                    for (int i = 0; i < activeEndpoints.Count; i++)
                     {
-                        matched = liveDev == null &&
-                            (string.Equals(ep.ID, preferredId, StringComparison.OrdinalIgnoreCase) ||
-                             string.Equals(ep.ID, configuredDev.ID, StringComparison.OrdinalIgnoreCase) ||
-                             string.Equals(ep.FriendlyName, configuredDev.FriendlyName, StringComparison.OrdinalIgnoreCase));
-                    }
-                    catch { }
+                        var ep = activeEndpoints[i];
+                        bool matched = false;
+                        try
+                        {
+                            matched = liveDev == null &&
+                                (string.Equals(ep.ID, preferredId, StringComparison.OrdinalIgnoreCase) ||
+                                 string.Equals(ep.ID, configuredDev.ID, StringComparison.OrdinalIgnoreCase) ||
+                                 string.Equals(ep.FriendlyName, configuredDev.FriendlyName, StringComparison.OrdinalIgnoreCase));
+                        }
+                        catch { }
 
-                    if (matched)
-                    {
-                        liveDev = ep;
-                    }
-                    else
-                    {
-                        try { ep.Dispose(); } catch { }
+                        if (matched)
+                        {
+                            liveDev = ep;
+                        }
+                        else
+                        {
+                            try { ep.Dispose(); } catch { }
+                        }
                     }
                 }
+                catch { }
             }
-            catch { }
-        }
 
-        if (liveDev == null)
+            if (liveDev == null)
+            {
+                AppLogger.Log($"[User Action] Slot {slotIndex} cannot resume: '{SafeFriendlyName(configuredDev)}' is currently offline/disconnected.");
+                return null;
+            }
+
+            if (!StartSlotPlayback(slotIndex, liveDev, delayMs, volumeFactor, isHardwareBound, isUserResume: true))
+            {
+                return null;
+            }
+
+            Interlocked.Exchange(ref _recoveryAttempts[idx], 0);
+            Volatile.Write(ref _inProbationUntil[idx], 0);
+            Volatile.Write(ref _autoResumeFailures[idx], 0);
+            AppLogger.Log($"[User Action] Slot {slotIndex} RESUMED with zero-drift calibrated sync on '{SafeFriendlyName(liveDev)}'.");
+            var resultDev = liveDev;
+            liveDev = null;
+            return resultDev;
+        }
+        finally
         {
-            AppLogger.Log($"[User Action] Slot {slotIndex} cannot resume: '{SafeFriendlyName(configuredDev)}' is currently offline/disconnected.");
-            return null;
+            liveDev?.Dispose();
         }
-
-        if (!StartSlotPlayback(slotIndex, liveDev, delayMs, volumeFactor, isHardwareBound))
-        {
-            try { liveDev.Dispose(); } catch { }
-            return null;
-        }
-
-        _recoveryAttempts[idx] = 0;
-        Volatile.Write(ref _inProbationUntil[idx], 0);
-        Volatile.Write(ref _autoResumeFailures[idx], 0);
-        AppLogger.Log($"[User Action] Slot {slotIndex} RESUMED with zero-drift calibrated sync on '{SafeFriendlyName(liveDev)}'.");
-        return liveDev;
     }
 
     private static string SafeFriendlyName(MMDevice? dev)
@@ -1579,31 +1909,41 @@ internal sealed class AudioEngineService : IDisposable
     /// </summary>
     public void ApplyDelays(int delay1Ms, int delay2Ms, int delay3Ms)
     {
-        _delayMs[0] = Math.Max(0, delay1Ms);
-        _delayMs[1] = Math.Max(0, delay2Ms);
-        _delayMs[2] = Math.Max(0, delay3Ms);
-
         lock (_bufferLock)
         {
+            _delayMs[0] = Math.Max(0, delay1Ms);
+            _delayMs[1] = Math.Max(0, delay2Ms);
+            _delayMs[2] = Math.Max(0, delay3Ms);
+
             if (!_isSlot1UserPaused && _delayLines[0] != null) _delayLines[0]!.DelayMs = _delayMs[0];
             if (!_isSlot2UserPaused && _delayLines[1] != null) _delayLines[1]!.DelayMs = _delayMs[1];
             if (!_isSlot3UserPaused && _delayLines[2] != null) _delayLines[2]!.DelayMs = _delayMs[2];
-        }
 
-        UpdateMaxBacklogLimits();
+            var capFormat = Volatile.Read(ref _capture)?.WaveFormat;
+            if (capFormat != null)
+            {
+                for (int i = 0; i < SlotCount; i++)
+                {
+                    UpdateSlotBacklogLimitsLocked(i, capFormat);
+                }
+            }
+        }
     }
 
     public void UpdateMaxBacklogLimits()
     {
-        var capFormat = _capture?.WaveFormat;
+        var capFormat = Volatile.Read(ref _capture)?.WaveFormat;
         if (capFormat == null) return;
-        for (int i = 0; i < SlotCount; i++)
+        lock (_bufferLock)
         {
-            UpdateSlotBacklogLimits(i, capFormat);
+            for (int i = 0; i < SlotCount; i++)
+            {
+                UpdateSlotBacklogLimitsLocked(i, capFormat);
+            }
         }
     }
 
-    private void UpdateSlotBacklogLimits(int idx, WaveFormat capFormat)
+    private void UpdateSlotBacklogLimitsLocked(int idx, WaveFormat capFormat)
     {
         int bps = capFormat.AverageBytesPerSecond;
         int blockAlign = Math.Max(1, capFormat.BlockAlign);
@@ -1619,15 +1959,16 @@ internal sealed class AudioEngineService : IDisposable
 
     public void ApplySystemAndAppVolumes(float vol1, bool bound1, float vol2, bool bound2, float vol3, bool bound3)
     {
-        _slotVolFactors[0] = vol1; _slotHardwareBound[0] = bound1;
-        _slotVolFactors[1] = vol2; _slotHardwareBound[1] = bound2;
-        _slotVolFactors[2] = vol3; _slotHardwareBound[2] = bound3;
-
+        float sysVol = Volatile.Read(ref _cachedSysVol);
         lock (_bufferLock)
         {
-            if (_sampleChannels[0] != null) _sampleChannels[0]!.Volume = _cachedSysVol * (bound1 ? 1.0f : vol1);
-            if (_sampleChannels[1] != null) _sampleChannels[1]!.Volume = _cachedSysVol * (bound2 ? 1.0f : vol2);
-            if (_sampleChannels[2] != null) _sampleChannels[2]!.Volume = _cachedSysVol * (bound3 ? 1.0f : vol3);
+            _slotVolFactors[0] = vol1; _slotHardwareBound[0] = bound1;
+            _slotVolFactors[1] = vol2; _slotHardwareBound[1] = bound2;
+            _slotVolFactors[2] = vol3; _slotHardwareBound[2] = bound3;
+
+            if (_sampleChannels[0] != null) _sampleChannels[0]!.Volume = sysVol * (bound1 ? 1.0f : vol1);
+            if (_sampleChannels[1] != null) _sampleChannels[1]!.Volume = sysVol * (bound2 ? 1.0f : vol2);
+            if (_sampleChannels[2] != null) _sampleChannels[2]!.Volume = sysVol * (bound3 ? 1.0f : vol3);
         }
     }
 
@@ -1648,63 +1989,78 @@ internal sealed class AudioEngineService : IDisposable
 
     /// <summary>
     /// Runs endpoint enumeration and WASAPI recovery on an MTA thread pool thread so COM calls never stall the UI thread.
+    /// Coalesces overlapping requests so concurrent slot drops are never lost.
     /// </summary>
     public async Task HandleDeviceChangeWhileStreamingAsync(
         IReadOnlyList<SlotRecoveryTarget> targets,
         bool resetRecoveryAttempts = false)
     {
-        if (_isClosing || !_isStreaming || _isInitializingStream || _stopRequested || _capture == null) return;
-        if (Interlocked.Exchange(ref _isHandlingDeviceChange, 1) == 1) return;
+        if (_isClosing || !_isStreaming || _isInitializingStream || _stopRequested || Volatile.Read(ref _capture) == null) return;
 
+        Volatile.Write(ref _deviceChangePending, 1);
         if (resetRecoveryAttempts)
         {
-            Array.Clear(_recoveryAttempts, 0, _recoveryAttempts.Length);
+            Volatile.Write(ref _deviceChangeResetPending, 1);
         }
+
+        if (Interlocked.Exchange(ref _isHandlingDeviceChange, 1) == 1) return;
 
         try
         {
             await Task.Run(() =>
             {
-                if (_isClosing || !_isStreaming || _isInitializingStream || _stopRequested || _capture == null) return;
-
-                var activeMap = new Dictionary<string, MMDevice>(StringComparer.OrdinalIgnoreCase);
-                try
+                while (Interlocked.Exchange(ref _deviceChangePending, 0) == 1)
                 {
-                    using var enumerator = new MMDeviceEnumerator();
-                    using var activeEndpoints = enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active);
+                    if (_isClosing || !_isStreaming || _isInitializingStream || _stopRequested || Volatile.Read(ref _capture) == null) break;
 
-                    for (int i = 0; i < activeEndpoints.Count; i++)
+                    bool resetNow = Interlocked.Exchange(ref _deviceChangeResetPending, 0) == 1;
+                    if (resetNow)
                     {
-                        var d = activeEndpoints[i];
-                        try
+                        for (int i = 0; i < SlotCount; i++)
                         {
-                            if (!activeMap.TryAdd(d.ID, d))
+                            Interlocked.Exchange(ref _recoveryAttempts[i], 0);
+                        }
+                    }
+
+                    var activeMap = new Dictionary<string, MMDevice>(StringComparer.OrdinalIgnoreCase);
+                    try
+                    {
+                        using var enumerator = new MMDeviceEnumerator();
+                        using var activeEndpoints = enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active);
+
+                        for (int i = 0; i < activeEndpoints.Count; i++)
+                        {
+                            var d = activeEndpoints[i];
+                            try
+                            {
+                                if (!activeMap.TryAdd(d.ID, d))
+                                {
+                                    try { d.Dispose(); } catch { }
+                                }
+                            }
+                            catch
                             {
                                 try { d.Dispose(); } catch { }
                             }
                         }
-                        catch
+
+                        foreach (var t in targets)
+                        {
+                            if (_isClosing || !_isStreaming || _stopRequested) break;
+                            CheckAndRestoreSlot(t, activeMap, resetNow);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        AppLogger.LogError("HandleDeviceChangeWhileStreamingAsync", ex);
+                        Debug.WriteLine($"[DeviceChange Handler Error] {ex.Message}");
+                    }
+                    finally
+                    {
+                        foreach (var d in activeMap.Values)
                         {
                             try { d.Dispose(); } catch { }
                         }
-                    }
-
-                    foreach (var t in targets)
-                    {
-                        if (_isClosing || !_isStreaming || _stopRequested) break;
-                        CheckAndRestoreSlot(t, activeMap, resetRecoveryAttempts);
-                    }
-                }
-                catch (Exception ex)
-                {
-                    AppLogger.LogError("HandleDeviceChangeWhileStreamingAsync", ex);
-                    Debug.WriteLine($"[DeviceChange Handler Error] {ex.Message}");
-                }
-                finally
-                {
-                    foreach (var d in activeMap.Values)
-                    {
-                        try { d.Dispose(); } catch { }
                     }
                 }
             }).ConfigureAwait(false);
@@ -1712,6 +2068,24 @@ internal sealed class AudioEngineService : IDisposable
         finally
         {
             Interlocked.Exchange(ref _isHandlingDeviceChange, 0);
+            if (Volatile.Read(ref _deviceChangePending) == 1 &&
+                !_isClosing && _isStreaming && !_isInitializingStream && !_stopRequested &&
+                Volatile.Read(ref _capture) != null &&
+                Interlocked.Exchange(ref _isHandlingDeviceChange, 1) == 0)
+            {
+                _ = Task.Run(() =>
+                {
+                    try
+                    {
+                        HandleDeviceChangeWhileStreamingAsync(targets, resetRecoveryAttempts: false).GetAwaiter().GetResult();
+                    }
+                    catch { }
+                    finally
+                    {
+                        Interlocked.Exchange(ref _isHandlingDeviceChange, 0);
+                    }
+                });
+            }
         }
     }
 
@@ -1724,15 +2098,21 @@ internal sealed class AudioEngineService : IDisposable
         if (slotIndex < 1 || slotIndex > SlotCount || string.IsNullOrEmpty(target.DeviceId)) return;
         int idx = slotIndex - 1;
 
-        if (string.IsNullOrEmpty(_configuredDeviceIds[idx]))
+        string lookupId;
+        bool isWireless;
+        lock (_bufferLock)
         {
-            _configuredDeviceIds[idx] = target.DeviceId;
+            if (string.IsNullOrEmpty(_configuredDeviceIds[idx]))
+            {
+                _configuredDeviceIds[idx] = target.DeviceId;
+            }
+            lookupId = _configuredDeviceIds[idx] ?? target.DeviceId;
+            if (!string.IsNullOrEmpty(target.DeviceName)) _configuredDeviceNames[idx] = target.DeviceName;
+            _delayMs[idx] = Math.Max(0, target.DelayMs);
+            _slotVolFactors[idx] = target.VolumeFactor;
+            _slotHardwareBound[idx] = target.IsHardwareBound;
+            isWireless = _isWireless[idx];
         }
-        string lookupId = _configuredDeviceIds[idx] ?? target.DeviceId;
-        if (!string.IsNullOrEmpty(target.DeviceName)) _configuredDeviceNames[idx] = target.DeviceName;
-        _delayMs[idx] = Math.Max(0, target.DelayMs);
-        _slotVolFactors[idx] = target.VolumeFactor;
-        _slotHardwareBound[idx] = target.IsHardwareBound;
 
         if (IsSlotAutoPaused(slotIndex) && !IsSlotUserPaused(slotIndex))
         {
@@ -1768,7 +2148,7 @@ internal sealed class AudioEngineService : IDisposable
                     SlotRestored?.Invoke(slotIndex, aliveDev.ID, SafeFriendlyName(aliveDev), false);
                 }
             }
-            else if (_isWireless[idx] && AutoIsolateStalledWireless)
+            else if (isWireless && AutoIsolateStalledWireless)
             {
                 TriggerAsyncAutoPause(slotIndex, "Bluetooth device offline", bumpFailureBackoff: false);
             }
@@ -1778,7 +2158,7 @@ internal sealed class AudioEngineService : IDisposable
             string? activeId = GetActiveDeviceId(slotIndex);
             if (activeId != null && !activeMap.ContainsKey(activeId))
             {
-                if (_isWireless[idx] && AutoIsolateStalledWireless)
+                if (isWireless && AutoIsolateStalledWireless)
                 {
                     TriggerAsyncAutoPause(slotIndex, "Bluetooth device disconnected", bumpFailureBackoff: false);
                 }
@@ -1804,16 +2184,25 @@ internal sealed class AudioEngineService : IDisposable
             string.Equals(SafeFriendlyName(d), targetName, StringComparison.OrdinalIgnoreCase));
     }
 
-    private void ScheduleSlotRecovery(int slotIndex)
+    private void ScheduleSlotRecovery(int slotIndex, long? expectedSlotGen = null)
     {
         if (_isClosing || !_isStreaming || _isInitializingStream || _stopRequested || slotIndex < 1 || slotIndex > SlotCount) return;
         int idx = slotIndex - 1;
+        bool isWireless;
+        long slotGen;
+        lock (_bufferLock)
+        {
+            isWireless = _isWireless[idx];
+            slotGen = _slotGenerations[idx];
+            if (expectedSlotGen.HasValue && slotGen != expectedSlotGen.Value) return;
+        }
+
         int attempt = Interlocked.Increment(ref _recoveryAttempts[idx]);
         if (attempt > MaxRecoveryAttempts)
         {
-            if (_isWireless[idx] && AutoIsolateStalledWireless)
+            if (isWireless && AutoIsolateStalledWireless)
             {
-                TriggerAsyncAutoPause(slotIndex, "Bluetooth recovery limit reached", bumpFailureBackoff: true);
+                TriggerAsyncAutoPause(slotIndex, "Bluetooth recovery limit reached", bumpFailureBackoff: true, expectedSlotGen: slotGen);
             }
             else
             {
@@ -1822,7 +2211,7 @@ internal sealed class AudioEngineService : IDisposable
             return;
         }
 
-        int delayMs = (_isWireless[idx] && AutoIsolateStalledWireless) ? 1200 : 750 * (1 << (attempt - 1));
+        int delayMs = (isWireless && AutoIsolateStalledWireless) ? 1200 : 750 * (1 << (attempt - 1));
         long gen = Volatile.Read(ref _streamGeneration);
         _ = Task.Run(async () =>
         {
@@ -1832,12 +2221,19 @@ internal sealed class AudioEngineService : IDisposable
                 if (gen != Volatile.Read(ref _streamGeneration) || _isClosing || !_isStreaming || _isInitializingStream || _stopRequested) return;
                 if (IsSlotPaused(slotIndex) || !IsSlotStalledOrNull(slotIndex)) return;
 
-                if (_isWireless[idx] && AutoIsolateStalledWireless)
+                string? targetId;
+                lock (_bufferLock)
                 {
-                    using var dev = OpenFreshActiveDevice(_configuredDeviceIds[idx]);
+                    if (_slotGenerations[idx] != slotGen) return;
+                    targetId = _configuredDeviceIds[idx];
+                }
+
+                if (isWireless && AutoIsolateStalledWireless)
+                {
+                    using var dev = OpenFreshActiveDevice(targetId);
                     if (dev == null)
                     {
-                        TriggerAsyncAutoPause(slotIndex, "Bluetooth headset out of range", bumpFailureBackoff: false);
+                        TriggerAsyncAutoPause(slotIndex, "Bluetooth headset out of range", bumpFailureBackoff: false, expectedSlotGen: slotGen);
                         return;
                     }
                 }
@@ -1851,16 +2247,30 @@ internal sealed class AudioEngineService : IDisposable
         });
     }
 
-    private void TriggerAsyncAutoPause(int slotIndex, string reason, bool bumpFailureBackoff)
+    private void TriggerAsyncAutoPause(int slotIndex, string reason, bool bumpFailureBackoff, long? expectedSlotGen = null)
     {
         if (_isClosing || !_isStreaming || _stopRequested || slotIndex < 1 || slotIndex > SlotCount) return;
         int idx = slotIndex - 1;
         if (IsSlotUserPaused(slotIndex)) return;
+
+        long slotGenSnapshot;
+        lock (_bufferLock)
+        {
+            slotGenSnapshot = _slotGenerations[idx];
+            if (expectedSlotGen.HasValue && slotGenSnapshot != expectedSlotGen.Value) return;
+        }
+
         if (Interlocked.CompareExchange(ref _autoPauseWorkQueued[idx], 1, 0) != 0) return;
 
-        Volatile.Write(ref _slotAutoPaused[idx], 1);
+        long nowTs = Stopwatch.GetTimestamp();
+        int previewFailures = bumpFailureBackoff
+            ? Math.Max(0, Volatile.Read(ref _autoResumeFailures[idx]) + 1) - 1
+            : Math.Max(0, Volatile.Read(ref _autoResumeFailures[idx]));
+        int previewBackoffMs = AutoResumeBackoffMs[Math.Clamp(previewFailures, 0, AutoResumeBackoffMs.Length - 1)];
+        Volatile.Write(ref _nextAutoResumeTs[idx], nowTs + (long)(previewBackoffMs * (Stopwatch.Frequency / 1000.0)));
         Volatile.Write(ref _inProbationUntil[idx], 0);
-        Volatile.Write(ref _lastAutoPauseTs[idx], Stopwatch.GetTimestamp());
+        Volatile.Write(ref _lastAutoPauseTs[idx], nowTs);
+        Volatile.Write(ref _slotAutoPaused[idx], 1);
         if (idx == 0) _slot1Stalled = true;
         else if (idx == 1) _slot2Stalled = true;
         else _slot3Stalled = true;
@@ -1870,26 +2280,41 @@ internal sealed class AudioEngineService : IDisposable
         {
             try
             {
-                if (gen != Volatile.Read(ref _streamGeneration) || _isClosing || !_isStreaming || _stopRequested || IsSlotUserPaused(slotIndex))
+                lock (_slotOpLocks[idx])
                 {
-                    return;
+                    long currentSlotGen;
+                    string? devName;
+                    lock (_bufferLock)
+                    {
+                        currentSlotGen = _slotGenerations[idx];
+                        devName = _configuredDeviceNames[idx];
+                    }
+
+                    if (gen != Volatile.Read(ref _streamGeneration) ||
+                        currentSlotGen != slotGenSnapshot ||
+                        _isClosing || !_isStreaming || _stopRequested ||
+                        IsSlotUserPaused(slotIndex) ||
+                        Volatile.Read(ref _slotAutoPaused[idx]) == 0)
+                    {
+                        return;
+                    }
+
+                    int failures = bumpFailureBackoff
+                        ? Interlocked.Increment(ref _autoResumeFailures[idx]) - 1
+                        : Math.Max(0, Volatile.Read(ref _autoResumeFailures[idx]));
+                    int backoffMs = AutoResumeBackoffMs[Math.Clamp(failures, 0, AutoResumeBackoffMs.Length - 1)];
+                    Volatile.Write(ref _nextAutoResumeTs[idx], Stopwatch.GetTimestamp() + (long)(backoffMs * (Stopwatch.Frequency / 1000.0)));
+
+                    string displayDevName = devName ?? $"Slot {slotIndex}";
+                    KillStreamSlotCore(slotIndex, incrementGeneration: true);
+                    ReanchorHealthySiblings(slotIndex, "auto-pause");
+
+                    AppLogger.Log($"[Slot {slotIndex}] AUTO-PAUSED '{displayDevName}' ({reason}). Next auto-resume check in {backoffMs / 1000}s.");
+                    SlotAutoPaused?.Invoke(slotIndex, displayDevName, reason);
+
+                    EnsureAutoResumeLoopRunning(gen);
+                    ReleaseAutoResumeSignal();
                 }
-
-                int failures = bumpFailureBackoff
-                    ? Interlocked.Increment(ref _autoResumeFailures[idx]) - 1
-                    : Math.Max(0, Volatile.Read(ref _autoResumeFailures[idx]));
-                int backoffMs = AutoResumeBackoffMs[Math.Clamp(failures, 0, AutoResumeBackoffMs.Length - 1)];
-                Volatile.Write(ref _nextAutoResumeTs[idx], Stopwatch.GetTimestamp() + (long)(backoffMs * (Stopwatch.Frequency / 1000.0)));
-
-                string devName = _configuredDeviceNames[idx] ?? $"Slot {slotIndex}";
-                KillStreamSlot(slotIndex);
-                ReanchorHealthySiblings(slotIndex, "auto-pause");
-
-                AppLogger.Log($"[Slot {slotIndex}] AUTO-PAUSED '{devName}' ({reason}). Next auto-resume check in {backoffMs / 1000}s.");
-                SlotAutoPaused?.Invoke(slotIndex, devName, reason);
-
-                EnsureAutoResumeLoopRunning(gen);
-                ReleaseAutoResumeSignal();
             }
             catch (Exception ex)
             {
@@ -1902,18 +2327,50 @@ internal sealed class AudioEngineService : IDisposable
         });
     }
 
-    private void InitializeEndpointNotificationClient()
+    private void InitializeEndpointNotificationClient(long streamGeneration)
     {
+        MMDeviceEnumerator? enumerator = null;
+        MMDeviceNotificationClient? client = null;
         try
         {
-            var oldClient = _notifClient;
-            var oldEnum = _notifEnumerator;
-            var oldStateHandler = _deviceStateChangedHandler;
-            var oldAddedHandler = _deviceAddedHandler;
-            _notifClient = null;
-            _notifEnumerator = null;
-            _deviceStateChangedHandler = null;
-            _deviceAddedHandler = null;
+            enumerator = new MMDeviceEnumerator();
+            client = enumerator.CreateNotificationClient(useSynchronizationContext: false);
+            EventHandler<DeviceStateChangedEventArgs> stateHandler = (_, e) => OnEndpointNotification(e.DeviceId, e.NewState, isStateChange: true);
+            EventHandler<DeviceNotificationEventArgs> addedHandler = (_, e) => OnEndpointNotification(e.DeviceId, DeviceState.Active, isStateChange: false);
+            client.DeviceStateChanged += stateHandler;
+            client.DeviceAdded += addedHandler;
+
+            MMDeviceNotificationClient? oldClient;
+            MMDeviceEnumerator? oldEnum;
+            EventHandler<DeviceStateChangedEventArgs>? oldStateHandler;
+            EventHandler<DeviceNotificationEventArgs>? oldAddedHandler;
+            bool aborted = false;
+
+            lock (_captureLifecycleLock)
+            {
+                if (_isClosing || _stopRequested || streamGeneration != Volatile.Read(ref _streamGeneration))
+                {
+                    aborted = true;
+                    oldClient = client;
+                    oldEnum = enumerator;
+                    oldStateHandler = stateHandler;
+                    oldAddedHandler = addedHandler;
+                }
+                else
+                {
+                    oldClient = _notifClient;
+                    oldEnum = _notifEnumerator;
+                    oldStateHandler = _deviceStateChangedHandler;
+                    oldAddedHandler = _deviceAddedHandler;
+                    _notifEnumerator = enumerator;
+                    _notifClient = client;
+                    _deviceStateChangedHandler = stateHandler;
+                    _deviceAddedHandler = addedHandler;
+                    enumerator = null;
+                    client = null;
+                }
+            }
+
             if (oldClient != null)
             {
                 if (oldStateHandler != null) { try { oldClient.DeviceStateChanged -= oldStateHandler; } catch { } }
@@ -1921,20 +2378,16 @@ internal sealed class AudioEngineService : IDisposable
                 try { oldClient.Dispose(); } catch { }
             }
             try { oldEnum?.Dispose(); } catch { }
-
-            var enumerator = new MMDeviceEnumerator();
-            var client = enumerator.CreateNotificationClient(useSynchronizationContext: false);
-            _deviceStateChangedHandler = (_, e) => OnEndpointNotification(e.DeviceId, e.NewState, isStateChange: true);
-            _deviceAddedHandler = (_, e) => OnEndpointNotification(e.DeviceId, DeviceState.Active, isStateChange: false);
-            client.DeviceStateChanged += _deviceStateChangedHandler;
-            client.DeviceAdded += _deviceAddedHandler;
-
-            _notifEnumerator = enumerator;
-            _notifClient = client;
+            if (aborted) return;
         }
         catch (Exception ex)
         {
             AppLogger.LogError("InitializeEndpointNotificationClient", ex);
+        }
+        finally
+        {
+            client?.Dispose();
+            enumerator?.Dispose();
         }
     }
 
@@ -1946,15 +2399,22 @@ internal sealed class AudioEngineService : IDisposable
         {
             if (isStateChange && newState != DeviceState.Active && AutoIsolateStalledWireless)
             {
-                for (int i = 0; i < SlotCount; i++)
+                var pauseTargets = new List<(int slot, long slotGen)>(SlotCount);
+                lock (_bufferLock)
                 {
-                    if (!IsSlotPaused(i + 1) && _isWireless[i] &&
-                        (string.Equals(_activeIds[i], deviceId, StringComparison.OrdinalIgnoreCase) ||
-                         string.Equals(_configuredDeviceIds[i], deviceId, StringComparison.OrdinalIgnoreCase)))
+                    for (int i = 0; i < SlotCount; i++)
                     {
-                        TriggerAsyncAutoPause(i + 1, $"Bluetooth endpoint state -> {newState}", bumpFailureBackoff: false);
-                        return;
+                        if (!IsSlotPaused(i + 1) && _isWireless[i] &&
+                            (string.Equals(_activeIds[i], deviceId, StringComparison.OrdinalIgnoreCase) ||
+                             string.Equals(_configuredDeviceIds[i], deviceId, StringComparison.OrdinalIgnoreCase)))
+                        {
+                            pauseTargets.Add((i + 1, _slotGenerations[i]));
+                        }
                     }
+                }
+                foreach (var (slot, slotGen) in pauseTargets)
+                {
+                    TriggerAsyncAutoPause(slot, $"Bluetooth endpoint state -> {newState}", bumpFailureBackoff: false, expectedSlotGen: slotGen);
                 }
                 return;
             }
@@ -1966,18 +2426,26 @@ internal sealed class AudioEngineService : IDisposable
                 {
                     if (Volatile.Read(ref _slotAutoPaused[i]) == 0 || IsSlotUserPaused(i + 1)) continue;
 
-                    bool match = string.Equals(_configuredDeviceIds[i], deviceId, StringComparison.OrdinalIgnoreCase);
-                    if (!match && !string.IsNullOrEmpty(_configuredDeviceNames[i]))
+                    string? cfgId;
+                    string? cfgName;
+                    lock (_bufferLock)
+                    {
+                        cfgId = _configuredDeviceIds[i];
+                        cfgName = _configuredDeviceNames[i];
+                    }
+
+                    bool match = string.Equals(cfgId, deviceId, StringComparison.OrdinalIgnoreCase);
+                    if (!match && !string.IsNullOrEmpty(cfgName))
                     {
                         activeName ??= TryGetDeviceFriendlyName(deviceId);
-                        match = string.Equals(_configuredDeviceNames[i], activeName, StringComparison.OrdinalIgnoreCase);
+                        match = string.Equals(cfgName, activeName, StringComparison.OrdinalIgnoreCase);
                     }
 
                     if (match)
                     {
                         Volatile.Write(ref _autoResumeFailures[i], 0);
                         Volatile.Write(ref _nextAutoResumeTs[i], Stopwatch.GetTimestamp() + (long)(1200 * (Stopwatch.Frequency / 1000.0)));
-                        AppLogger.Log($"[Slot {i + 1}] Detected Bluetooth endpoint '{_configuredDeviceNames[i] ?? deviceId}' back Active; scheduling auto-resume.");
+                        AppLogger.Log($"[Slot {i + 1}] Detected Bluetooth endpoint '{cfgName ?? deviceId}' back Active; scheduling auto-resume.");
                         EnsureAutoResumeLoopRunning(Volatile.Read(ref _streamGeneration));
                         ReleaseAutoResumeSignal();
                     }
@@ -2009,7 +2477,7 @@ internal sealed class AudioEngineService : IDisposable
         try { _autoResumeSignal.Release(); } catch { }
     }
 
-    private void CancelAutoResumeLoop(bool waitBriefly = false)
+    private bool CancelAutoResumeLoop(int waitTimeoutMs = 0)
     {
         CancellationTokenSource? oldCts;
         Task? oldTask;
@@ -2024,14 +2492,16 @@ internal sealed class AudioEngineService : IDisposable
         {
             try { oldCts.Cancel(); } catch { }
         }
-        if (waitBriefly && oldTask != null)
+        bool completed = true;
+        if (waitTimeoutMs > 0 && oldTask != null)
         {
-            try { oldTask.Wait(350); } catch { }
+            try { completed = oldTask.Wait(waitTimeoutMs); } catch { completed = true; }
         }
         if (oldCts != null)
         {
             try { oldCts.Dispose(); } catch { }
         }
+        return completed;
     }
 
     private void EnsureAutoResumeLoopRunning(long generation)
@@ -2108,75 +2578,67 @@ internal sealed class AudioEngineService : IDisposable
 
     private void TryAutoResumeSlot(int slotIndex, long generation)
     {
-        if (generation != Volatile.Read(ref _streamGeneration) || _isClosing || !_isStreaming || _stopRequested || _capture == null) return;
+        if (generation != Volatile.Read(ref _streamGeneration) || _isClosing || !_isStreaming || _stopRequested || Volatile.Read(ref _capture) == null) return;
         int idx = slotIndex - 1;
         if (Volatile.Read(ref _slotAutoPaused[idx]) == 0 || IsSlotUserPaused(slotIndex)) return;
 
         // Defer briefly if a healthy sibling just experienced a BT hard trim
         long nowTs = Stopwatch.GetTimestamp();
-        for (int j = 0; j < SlotCount; j++)
+        string? targetId;
+        string? targetName;
+        int delayMs;
+        float volFactor;
+        bool isHardwareBound;
+        lock (_bufferLock)
         {
-            if (j == idx || _outputs[j] == null || IsSlotPaused(j + 1)) continue;
-            if (_lastHardTrimTs[j] > 0 && ElapsedMs(_lastHardTrimTs[j], nowTs) < 2000)
+            for (int j = 0; j < SlotCount; j++)
             {
-                Volatile.Write(ref _nextAutoResumeTs[idx], nowTs + (long)(3000 * (Stopwatch.Frequency / 1000.0)));
-                return;
-            }
-        }
-
-        string? targetId = _configuredDeviceIds[idx];
-        string? targetName = _configuredDeviceNames[idx];
-        if (string.IsNullOrEmpty(targetId) && string.IsNullOrEmpty(targetName)) return;
-
-        MMDevice? liveDev = OpenFreshActiveDevice(targetId);
-        if (liveDev == null && !string.IsNullOrEmpty(targetName))
-        {
-            try
-            {
-                using var enumerator = new MMDeviceEnumerator();
-                using var endpoints = enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active);
-                for (int i = 0; i < endpoints.Count; i++)
+                if (j == idx || _outputs[j] == null || IsSlotPaused(j + 1)) continue;
+                long lastTrim = Volatile.Read(ref _lastHardTrimTs[j]);
+                if (lastTrim > 0 && ElapsedMs(lastTrim, nowTs) < 2000)
                 {
-                    var ep = endpoints[i];
-                    if (liveDev == null && string.Equals(SafeFriendlyName(ep), targetName, StringComparison.OrdinalIgnoreCase))
-                    {
-                        liveDev = ep;
-                    }
-                    else
-                    {
-                        try { ep.Dispose(); } catch { }
-                    }
+                    Volatile.Write(ref _nextAutoResumeTs[idx], nowTs + (long)(3000 * (Stopwatch.Frequency / 1000.0)));
+                    return;
                 }
             }
-            catch { }
+            targetId = _configuredDeviceIds[idx];
+            targetName = _configuredDeviceNames[idx];
+            delayMs = _delayMs[idx];
+            volFactor = _slotVolFactors[idx];
+            isHardwareBound = _slotHardwareBound[idx];
         }
 
-        if (liveDev == null)
+        if (string.IsNullOrEmpty(targetId) && string.IsNullOrEmpty(targetName)) return;
+
+        string liveId;
+        string liveName;
+        using (MMDevice? liveDev = OpenFreshActiveDevice(targetId) ?? FindActiveDeviceByName(targetName))
         {
-            int failures = Math.Max(0, Volatile.Read(ref _autoResumeFailures[idx]));
-            int offlineWaitMs = Math.Min(15000, AutoResumeBackoffMs[Math.Clamp(failures, 0, AutoResumeBackoffMs.Length - 1)]);
-            Volatile.Write(ref _nextAutoResumeTs[idx], Stopwatch.GetTimestamp() + (long)(offlineWaitMs * (Stopwatch.Frequency / 1000.0)));
+            if (liveDev == null)
+            {
+                if (generation != Volatile.Read(ref _streamGeneration) || _isClosing || !_isStreaming || _stopRequested) return;
+                int failures = Math.Max(0, Volatile.Read(ref _autoResumeFailures[idx]));
+                int offlineWaitMs = Math.Min(15000, AutoResumeBackoffMs[Math.Clamp(failures, 0, AutoResumeBackoffMs.Length - 1)]);
+                Volatile.Write(ref _nextAutoResumeTs[idx], Stopwatch.GetTimestamp() + (long)(offlineWaitMs * (Stopwatch.Frequency / 1000.0)));
+                return;
+            }
+
+            liveName = SafeFriendlyName(liveDev);
+            liveId = liveDev.ID;
+        }
+
+        if (generation != Volatile.Read(ref _streamGeneration) || _isClosing || !_isStreaming || _stopRequested || IsSlotUserPaused(slotIndex))
+        {
             return;
         }
 
-        string liveId;
-        string liveName = SafeFriendlyName(liveDev);
-        try
+        if (StartSlotPlaybackById(slotIndex, liveId, delayMs, volFactor, isHardwareBound, startPlayback: true, isUserResume: false))
         {
-            liveId = liveDev.ID;
-        }
-        finally
-        {
-            try { liveDev.Dispose(); } catch { }
-        }
-
-        Volatile.Write(ref _inProbationUntil[idx], Stopwatch.GetTimestamp() + (long)(ProbationDurationMs * (Stopwatch.Frequency / 1000.0)));
-        if (StartSlotPlaybackById(slotIndex, liveId, _delayMs[idx], _slotVolFactors[idx], _slotHardwareBound[idx], startPlayback: true))
-        {
+            Volatile.Write(ref _inProbationUntil[idx], Stopwatch.GetTimestamp() + (long)(ProbationDurationMs * (Stopwatch.Frequency / 1000.0)));
             AppLogger.Log($"[Slot {slotIndex}] AUTO-RESUMED on '{liveName}' (Zero-Drift sync, 5s signal probation active).");
             SlotRestored?.Invoke(slotIndex, liveId, liveName, true);
         }
-        else
+        else if (generation == Volatile.Read(ref _streamGeneration) && !_isClosing && _isStreaming && !_stopRequested && !IsSlotUserPaused(slotIndex))
         {
             Volatile.Write(ref _inProbationUntil[idx], 0);
             int failures = Interlocked.Increment(ref _autoResumeFailures[idx]) - 1;
@@ -2187,7 +2649,8 @@ internal sealed class AudioEngineService : IDisposable
 
     private void OnSystemVolumeNotification(AudioVolumeNotificationData data)
     {
-        _cachedSysVol = data.MasterVolume;
+        if (_isClosing || _stopRequested || !_isStreaming) return;
+        Volatile.Write(ref _cachedSysVol, data.MasterVolume);
         SystemVolumeChanged?.Invoke();
         SystemMuteObserved?.Invoke(data.Muted);
     }
@@ -2201,27 +2664,40 @@ internal sealed class AudioEngineService : IDisposable
         {
             foreach (var deviceId in wirelessDeviceIds)
             {
-                var dev = OpenFreshActiveDevice(deviceId);
-                if (dev == null) continue;
-
-                WasapiPlayer? player = null;
+                MMDevice? dev = null;
                 try
                 {
-                    var mixFormat = GetDeviceMixFormat(dev);
-                    var dummyProv = new BufferedWaveProvider(mixFormat) { DiscardOnBufferOverflow = true };
-                    long bytesNeeded = mixFormat.AverageBytesPerSecond;
-                    bytesNeeded -= bytesNeeded % mixFormat.BlockAlign;
-                    WriteSilencePadding(dummyProv, bytesNeeded);
+                    try
+                    {
+                        dev = OpenFreshActiveDevice(deviceId);
+                        if (dev == null) continue;
 
-                    player = new WasapiPlayerBuilder().WithDevice(dev).Build();
-                    player.Init(dummyProv);
-                    player.Play();
-                    players.Add((player, dev));
+                        WasapiPlayer? player = null;
+                        try
+                        {
+                            var mixFormat = GetDeviceMixFormat(dev);
+                            var dummyProv = new BufferedWaveProvider(mixFormat) { DiscardOnBufferOverflow = true };
+                            long bytesNeeded = mixFormat.AverageBytesPerSecond;
+                            bytesNeeded -= bytesNeeded % mixFormat.BlockAlign;
+                            WriteSilencePadding(dummyProv, bytesNeeded);
+
+                            player = new WasapiPlayerBuilder().WithDevice(dev).Build();
+                            player.Init(dummyProv);
+                            player.Play();
+                            players.Add((player, dev));
+                            player = null;
+                            dev = null;
+                        }
+                        finally
+                        {
+                            DisposePlayerCleanly(player);
+                        }
+                    }
+                    catch { }
                 }
-                catch
+                finally
                 {
-                    DisposePlayerCleanly(player);
-                    try { dev.Dispose(); } catch { }
+                    dev?.Dispose();
                 }
             }
 
@@ -2262,13 +2738,22 @@ internal sealed class AudioEngineService : IDisposable
             builder = builder.WithMmcssThreadPriority(isWireless ? "Audio" : "Pro Audio");
         }
 
-        var player = builder.Build();
-        player.Init(source);
-        if (startPlayback)
+        WasapiPlayer? player = null;
+        try
         {
-            player.Play();
+            player = builder.Build();
+            player.Init(source);
+            if (startPlayback)
+            {
+                player.Play();
+            }
+            return player;
         }
-        return player;
+        catch
+        {
+            DisposePlayerCleanly(player);
+            throw;
+        }
     }
 
     private CancellationToken ReplaceCalCts()
@@ -2305,45 +2790,77 @@ internal sealed class AudioEngineService : IDisposable
 
     public async Task StartCalibrationAudioAsync(int slot, MMDevice? dev1, MMDevice? dev2, MMDevice? dev3, MMDevice? singleDev)
     {
-        var token = ReplaceCalCts();
-
         string? id1 = dev1?.ID;
         string? id2 = dev2?.ID;
         string? id3 = dev3?.ID;
         string? singleId = singleDev?.ID;
+        string requestKey = slot == 0 ? $"0|{id1}|{id2}|{id3}" : $"{slot}|{singleId}";
 
-        await _calAudioLock.WaitAsync();
+        Task? inFlightMatchingTask = null;
+        lock (_calStateLock)
+        {
+            if (_calInitTask != null && !_calInitTask.IsCompleted && string.Equals(_calInitKey, requestKey, StringComparison.Ordinal))
+            {
+                inFlightMatchingTask = _calInitTask;
+            }
+        }
+        if (inFlightMatchingTask != null)
+        {
+            await inFlightMatchingTask.ConfigureAwait(false);
+            return;
+        }
+
+        var token = ReplaceCalCts();
+        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        lock (_calStateLock)
+        {
+            _calInitTask = tcs.Task;
+            _calInitKey = requestKey;
+        }
+
+        await _calAudioLock.WaitAsync().ConfigureAwait(false);
         try
         {
             await Task.Run(() =>
             {
                 StopCalibrationAudioInternal();
-                if (token.IsCancellationRequested) return;
+                if (token.IsCancellationRequested || _isClosing) return;
 
                 if (slot == 0)
                 {
                     var activeIds = new (string? id, int slot)[] { (id1, 1), (id2, 2), (id3, 3) };
                     foreach (var (id, slotIndex) in activeIds)
                     {
-                        if (token.IsCancellationRequested) break;
+                        if (token.IsCancellationRequested || _isClosing) break;
                         var dev = OpenFreshActiveDevice(id);
                         if (dev == null) continue;
                         WasapiPlayer? player = null;
+                        EventHandler<StoppedEventArgs>? stoppedHandler = null;
                         try
                         {
                             bool isWireless = IsWirelessDevice(dev);
-                            int latency = isWireless ? 100 : 50;
+                            int latency = GetWasapiLatencyMs(isWireless);
                             var mixFormat = GetDeviceMixFormat(dev);
-                            var provider = new CalibrationClickProvider(mixFormat.SampleRate, mixFormat.Channels);
-                            player = CreateWasapiPlayer(dev, provider, latency, isWireless, startPlayback: true);
+                            int clickChannels = Math.Clamp(mixFormat.Channels, 1, 2);
+                            var provider = new CalibrationClickProvider(mixFormat.SampleRate, clickChannels);
+                            player = CreateWasapiPlayer(dev, provider, latency, isWireless, startPlayback: false);
 
-                            lock (_globalCalOutputs)
+                            var capturedPlayer = player;
+                            stoppedHandler = (_, _) => RemoveDeadGlobalCalOutput(capturedPlayer);
+                            player.PlaybackStopped += stoppedHandler;
+                            player.Play();
+
+                            lock (_calStateLock)
                             {
-                                _globalCalOutputs.Add((player, dev, provider, slotIndex, isWireless));
+                                _globalCalOutputs.Add((player, dev, provider, slotIndex, isWireless, stoppedHandler));
                             }
                         }
                         catch (Exception ex)
                         {
+                            if (player != null && stoppedHandler != null)
+                            {
+                                try { player.PlaybackStopped -= stoppedHandler; } catch { }
+                            }
                             DisposePlayerCleanly(player);
                             try { dev.Dispose(); } catch { }
                             AppLogger.LogError($"GlobalCalAudio Slot {slotIndex}", ex);
@@ -2352,29 +2869,44 @@ internal sealed class AudioEngineService : IDisposable
                     return;
                 }
 
-                if (string.IsNullOrEmpty(singleId) || token.IsCancellationRequested) return;
+                if (string.IsNullOrEmpty(singleId) || token.IsCancellationRequested || _isClosing) return;
                 var singleOwned = OpenFreshActiveDevice(singleId);
                 if (singleOwned == null) return;
                 WasapiPlayer? singlePlayer = null;
+                EventHandler<StoppedEventArgs>? singleStoppedHandler = null;
                 try
                 {
                     bool isWireless = IsWirelessDevice(singleOwned);
-                    int latency = isWireless ? 100 : 50;
+                    int latency = GetWasapiLatencyMs(isWireless);
                     var mixFormat = GetDeviceMixFormat(singleOwned);
-                    var provider = new CalibrationClickProvider(mixFormat.SampleRate, mixFormat.Channels);
-                    singlePlayer = CreateWasapiPlayer(singleOwned, provider, latency, isWireless, startPlayback: true);
+                    int clickChannels = Math.Clamp(mixFormat.Channels, 1, 2);
+                    var provider = new CalibrationClickProvider(mixFormat.SampleRate, clickChannels);
+                    singlePlayer = CreateWasapiPlayer(singleOwned, provider, latency, isWireless, startPlayback: false);
 
-                    _calClickProvider = provider;
-                    _calPlayer = singlePlayer;
-                    _calPlayerDevice = singleOwned;
+                    var capturedSingle = singlePlayer;
+                    singleStoppedHandler = (_, _) => RemoveDeadSingleCalOutput(capturedSingle);
+                    singlePlayer.PlaybackStopped += singleStoppedHandler;
+                    singlePlayer.Play();
+
+                    lock (_calStateLock)
+                    {
+                        _calClickProvider = provider;
+                        _calPlayer = singlePlayer;
+                        _calPlayerDevice = singleOwned;
+                        _calPlayerStoppedHandler = singleStoppedHandler;
+                    }
                 }
                 catch (Exception ex)
                 {
+                    if (singlePlayer != null && singleStoppedHandler != null)
+                    {
+                        try { singlePlayer.PlaybackStopped -= singleStoppedHandler; } catch { }
+                    }
                     DisposePlayerCleanly(singlePlayer);
                     try { singleOwned.Dispose(); } catch { }
                     AppLogger.LogError($"CalAudio Slot {slot}", ex);
                 }
-            });
+            }).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -2382,7 +2914,71 @@ internal sealed class AudioEngineService : IDisposable
         }
         finally
         {
+            lock (_calStateLock)
+            {
+                if (ReferenceEquals(_calInitTask, tcs.Task))
+                {
+                    _calInitTask = null;
+                    _calInitKey = null;
+                }
+            }
+            tcs.TrySetResult();
             _calAudioLock.Release();
+        }
+    }
+
+    private void RemoveDeadGlobalCalOutput(WasapiPlayer deadPlayer)
+    {
+        MMDevice? devToDispose = null;
+        EventHandler<StoppedEventArgs>? handler = null;
+        lock (_calStateLock)
+        {
+            for (int i = _globalCalOutputs.Count - 1; i >= 0; i--)
+            {
+                if (ReferenceEquals(_globalCalOutputs[i].player, deadPlayer))
+                {
+                    devToDispose = _globalCalOutputs[i].device;
+                    handler = _globalCalOutputs[i].stoppedHandler;
+                    _globalCalOutputs.RemoveAt(i);
+                    break;
+                }
+            }
+        }
+        if (devToDispose != null || handler != null)
+        {
+            EnqueueCleanup(() =>
+            {
+                if (handler != null) { try { deadPlayer.PlaybackStopped -= handler; } catch { } }
+                DisposePlayerCleanly(deadPlayer);
+                try { devToDispose?.Dispose(); } catch { }
+            });
+        }
+    }
+
+    private void RemoveDeadSingleCalOutput(WasapiPlayer deadPlayer)
+    {
+        MMDevice? devToDispose = null;
+        EventHandler<StoppedEventArgs>? handler = null;
+        lock (_calStateLock)
+        {
+            if (ReferenceEquals(_calPlayer, deadPlayer))
+            {
+                devToDispose = _calPlayerDevice;
+                handler = _calPlayerStoppedHandler;
+                _calPlayer = null;
+                _calPlayerDevice = null;
+                _calClickProvider = null;
+                _calPlayerStoppedHandler = null;
+            }
+        }
+        if (devToDispose != null || handler != null)
+        {
+            EnqueueCleanup(() =>
+            {
+                if (handler != null) { try { deadPlayer.PlaybackStopped -= handler; } catch { } }
+                DisposePlayerCleanly(deadPlayer);
+                try { devToDispose?.Dispose(); } catch { }
+            });
         }
     }
 
@@ -2415,47 +3011,99 @@ internal sealed class AudioEngineService : IDisposable
 
     private void StopCalibrationAudioInternal()
     {
-        lock (_globalCalOutputs)
+        List<(WasapiPlayer player, MMDevice device, CalibrationClickProvider provider, int slotIndex, bool isWireless, EventHandler<StoppedEventArgs> stoppedHandler)> globalCopy;
+        WasapiPlayer? singlePlayer;
+        MMDevice? singleDev;
+        EventHandler<StoppedEventArgs>? singleHandler;
+
+        lock (_calStateLock)
         {
-            foreach (var (player, device, _, _, _) in _globalCalOutputs)
-            {
-                DisposePlayerCleanly(player);
-                try { device.Dispose(); } catch { }
-            }
+            globalCopy = new List<(WasapiPlayer, MMDevice, CalibrationClickProvider, int, bool, EventHandler<StoppedEventArgs>)>(_globalCalOutputs);
             _globalCalOutputs.Clear();
+            singlePlayer = _calPlayer;
+            singleDev = _calPlayerDevice;
+            singleHandler = _calPlayerStoppedHandler;
+            _calPlayer = null;
+            _calPlayerDevice = null;
+            _calClickProvider = null;
+            _calPlayerStoppedHandler = null;
         }
 
-        DisposePlayerCleanly(_calPlayer);
-        try { _calPlayerDevice?.Dispose(); } catch { }
-        _calPlayer = null;
-        _calPlayerDevice = null;
-        _calClickProvider = null;
+        foreach (var (player, device, _, _, _, handler) in globalCopy)
+        {
+            try { player.PlaybackStopped -= handler; } catch { }
+            DisposePlayerCleanly(player);
+            try { device.Dispose(); } catch { }
+        }
+
+        if (singlePlayer != null && singleHandler != null)
+        {
+            try { singlePlayer.PlaybackStopped -= singleHandler; } catch { }
+        }
+        DisposePlayerCleanly(singlePlayer);
+        try { singleDev?.Dispose(); } catch { }
     }
 
     public void TriggerCalibrationImpact(int activeSlot, MMDevice? activeCalDev, int delay1Ms, int delay2Ms, int delay3Ms)
     {
         if (activeSlot == 0)
         {
-            lock (_globalCalOutputs)
+            List<(CalibrationClickProvider provider, int slot, bool isWireless)> targets;
+            lock (_calStateLock)
             {
-                foreach (var (_, _, provider, slot, isWireless) in _globalCalOutputs)
+                targets = new List<(CalibrationClickProvider, int, bool)>(_globalCalOutputs.Count);
+                foreach (var (_, _, provider, slot, isWireless, _) in _globalCalOutputs)
                 {
-                    int delay = slot switch
-                    {
-                        1 => delay1Ms,
-                        2 => delay2Ms,
-                        3 => delay3Ms,
-                        _ => 0
-                    };
-                    provider.Trigger(GetBasePaddingMs(isWireless) + delay);
+                    targets.Add((provider, slot, isWireless));
                 }
+            }
+            foreach (var (provider, slot, isWireless) in targets)
+            {
+                int delay = slot switch
+                {
+                    1 => delay1Ms,
+                    2 => delay2Ms,
+                    3 => delay3Ms,
+                    _ => 0
+                };
+                provider.Trigger(GetBasePaddingMs(isWireless) + delay);
             }
         }
         else
         {
+            CalibrationClickProvider? provider;
+            lock (_calStateLock)
+            {
+                provider = _calClickProvider;
+            }
             bool isWireless = activeCalDev != null && IsWirelessDevice(activeCalDev);
-            _calClickProvider?.Trigger(GetBasePaddingMs(isWireless));
+            provider?.Trigger(GetBasePaddingMs(isWireless));
         }
+    }
+
+    private static MMDevice? FindActiveDeviceByName(string? targetName)
+    {
+        if (string.IsNullOrEmpty(targetName)) return null;
+        MMDevice? matched = null;
+        try
+        {
+            using var enumerator = new MMDeviceEnumerator();
+            using var endpoints = enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active);
+            for (int i = 0; i < endpoints.Count; i++)
+            {
+                var ep = endpoints[i];
+                if (matched == null && string.Equals(SafeFriendlyName(ep), targetName, StringComparison.OrdinalIgnoreCase))
+                {
+                    matched = ep;
+                }
+                else
+                {
+                    try { ep.Dispose(); } catch { }
+                }
+            }
+        }
+        catch { }
+        return matched;
     }
 
     public void Dispose()
@@ -2468,10 +3116,34 @@ internal sealed class AudioEngineService : IDisposable
             try { pendingInit.Wait(1200); } catch { }
             StopStreaming();
         }
-        try { StopCalibrationAudioAsync().Wait(1000); } catch { }
+        bool calStopped = false;
+        try { calStopped = StopCalibrationAudioAsync().Wait(1000); } catch { }
         try { WaitForPendingCleanupAsync(1500).GetAwaiter().GetResult(); } catch { }
         CancelCalCts();
-        CancelAutoResumeLoop(waitBriefly: true);
-        try { _autoResumeSignal.Dispose(); } catch { }
+        lock (_captureLifecycleLock)
+        {
+            if (_notifClient != null)
+            {
+                if (_deviceStateChangedHandler != null) { try { _notifClient.DeviceStateChanged -= _deviceStateChangedHandler; } catch { } }
+                if (_deviceAddedHandler != null) { try { _notifClient.DeviceAdded -= _deviceAddedHandler; } catch { } }
+                try { _notifClient.Dispose(); } catch { }
+                _notifClient = null;
+            }
+            if (_notifEnumerator != null)
+            {
+                try { _notifEnumerator.Dispose(); } catch { }
+                _notifEnumerator = null;
+            }
+            _deviceStateChangedHandler = null;
+            _deviceAddedHandler = null;
+        }
+        if (CancelAutoResumeLoop(waitTimeoutMs: 1200))
+        {
+            try { _autoResumeSignal.Dispose(); } catch { }
+        }
+        if (calStopped)
+        {
+            try { _calAudioLock.Dispose(); } catch { }
+        }
     }
 }

@@ -20,18 +20,7 @@ internal static class Program
     [STAThread]
     public static void Main(string[] args)
     {
-        Mutex? singleInstanceMutex = null;
-        bool ownsMutex = false;
-
-        try
-        {
-            singleInstanceMutex = new Mutex(true, SingleInstanceMutexName, out ownsMutex);
-        }
-        catch (AbandonedMutexException)
-        {
-            // Mutex was abandoned by a previous crashed instance; we now own it safely
-            ownsMutex = true;
-        }
+        using var singleInstanceMutex = AcquireSingleInstanceMutex(out bool ownsMutex);
 
         if (!ownsMutex)
         {
@@ -63,19 +52,45 @@ internal static class Program
                 catch { }
             }
 
-            try { singleInstanceMutex?.Dispose(); } catch { }
             return;
         }
 
-        AppLogger.Initialize();
-
-        EventWaitHandle? primaryWakeupEvent = null;
-        RegisteredWaitHandle? registeredWait = null;
         try
         {
-            primaryWakeupEvent = new EventWaitHandle(false, EventResetMode.AutoReset, WakeupEventName);
+            RunPrimaryInstance(args);
+        }
+        finally
+        {
+            if (singleInstanceMutex != null)
+            {
+                try { singleInstanceMutex.ReleaseMutex(); } catch { }
+            }
+        }
+    }
+
+    private static Mutex? AcquireSingleInstanceMutex(out bool ownsMutex)
+    {
+        try
+        {
+            return new Mutex(true, SingleInstanceMutexName, out ownsMutex);
+        }
+        catch (AbandonedMutexException ex)
+        {
+            // Mutex was abandoned by a previous crashed instance; we now own it safely
+            ownsMutex = true;
+            return ex.Mutex;
+        }
+    }
+
+    private static EventWaitHandle? TryCreateWakeupEvent(out RegisteredWaitHandle? registeredWait)
+    {
+        registeredWait = null;
+        EventWaitHandle? ev = null;
+        try
+        {
+            ev = new EventWaitHandle(false, EventResetMode.AutoReset, WakeupEventName);
             registeredWait = ThreadPool.RegisterWaitForSingleObject(
-                primaryWakeupEvent,
+                ev,
                 static (_, timedOut) =>
                 {
                     if (!timedOut)
@@ -86,54 +101,77 @@ internal static class Program
                 state: null,
                 millisecondsTimeOutInterval: Timeout.Infinite,
                 executeOnlyOnce: false);
+            var owned = ev;
+            ev = null;
+            return owned;
         }
         catch (Exception ex)
         {
             AppLogger.LogError("WakeupEvent registration", ex);
-        }
-
-        // 1. Trap unhandled AppDomain exceptions (e.g. unexpected COM audio driver errors)
-        AppDomain.CurrentDomain.UnhandledException += (s, e) =>
-        {
-            try
-            {
-                var ex = e.ExceptionObject as Exception;
-                AppLogger.LogError($"CRITICAL UNHANDLED EXCEPTION (Terminating={e.IsTerminating})", ex);
-                System.Diagnostics.Debug.WriteLine($"[CRITICAL UNHANDLED EXCEPTION] {ex?.Message}\n{ex?.StackTrace}");
-            }
-            catch { }
-        };
-
-        // 2. Prevent unobserved background task exceptions from terminating the process
-        TaskScheduler.UnobservedTaskException += (s, e) =>
-        {
-            try
-            {
-                AppLogger.LogError("UNOBSERVED TASK EXCEPTION", e.Exception);
-                System.Diagnostics.Debug.WriteLine($"[UNOBSERVED TASK EXCEPTION] {e.Exception?.Message}");
-                e.SetObserved();
-            }
-            catch { }
-        };
-
-        // 3. Start Avalonia Desktop application lifetime
-        try
-        {
-            BuildAvaloniaApp().StartWithClassicDesktopLifetime(args);
-        }
-        catch (Exception ex)
-        {
-            AppLogger.LogError("FATAL MAIN LOOP EXCEPTION", ex);
-            throw;
+            return null;
         }
         finally
         {
-            try { registeredWait?.Unregister(null); } catch { }
-            try { primaryWakeupEvent?.Dispose(); } catch { }
-            if (singleInstanceMutex != null)
+            ev?.Dispose();
+        }
+    }
+
+    private static void RunPrimaryInstance(string[] args)
+    {
+        RegisteredWaitHandle? registeredWait = null;
+        using var primaryWakeupEvent = TryCreateWakeupEvent(out registeredWait);
+        try
+        {
+            AppLogger.Initialize();
+
+            // 1. Trap unhandled AppDomain exceptions (e.g. unexpected COM audio driver errors)
+            AppDomain.CurrentDomain.UnhandledException += (s, e) =>
             {
-                try { singleInstanceMutex.ReleaseMutex(); } catch { }
-                try { singleInstanceMutex.Dispose(); } catch { }
+                try
+                {
+                    var ex = e.ExceptionObject as Exception;
+                    AppLogger.LogError($"CRITICAL UNHANDLED EXCEPTION (Terminating={e.IsTerminating})", ex);
+                    System.Diagnostics.Debug.WriteLine($"[CRITICAL UNHANDLED EXCEPTION] {ex?.Message}\n{ex?.StackTrace}");
+                }
+                catch { }
+            };
+
+            // 2. Prevent unobserved background task exceptions from terminating the process
+            TaskScheduler.UnobservedTaskException += (s, e) =>
+            {
+                try
+                {
+                    AppLogger.LogError("UNOBSERVED TASK EXCEPTION", e.Exception);
+                    System.Diagnostics.Debug.WriteLine($"[UNOBSERVED TASK EXCEPTION] {e.Exception?.Message}");
+                    e.SetObserved();
+                }
+                catch { }
+            };
+
+            // 3. Start Avalonia Desktop application lifetime
+            try
+            {
+                BuildAvaloniaApp().StartWithClassicDesktopLifetime(args);
+            }
+            catch (Exception ex)
+            {
+                AppLogger.LogError("FATAL MAIN LOOP EXCEPTION", ex);
+                throw;
+            }
+        }
+        finally
+        {
+            if (registeredWait != null)
+            {
+                try
+                {
+                    using var waitDone = new ManualResetEvent(false);
+                    if (registeredWait.Unregister(waitDone))
+                    {
+                        waitDone.WaitOne(500);
+                    }
+                }
+                catch { }
             }
             AppLogger.Shutdown();
         }

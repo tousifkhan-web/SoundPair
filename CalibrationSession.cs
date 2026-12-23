@@ -11,6 +11,7 @@ namespace SoundPair;
 internal sealed class CalibrationSession
 {
     public const double HumanReactionCompensationMs = 200.0;
+    public const int MaxLatencyMs = 3000;
 
     public int ActiveSlot { get; set; } // 0 = Global, 1..3 = Slot
     public int NudgeOffsetMs { get; set; }
@@ -30,21 +31,22 @@ internal sealed class CalibrationSession
         {
             if (ActiveSlot == 0)
             {
-                return Math.Max(0, globalOffsetMs + NudgeOffsetMs + MeasuredAdjustMs);
+                return Math.Clamp(globalOffsetMs + NudgeOffsetMs + MeasuredAdjustMs, 0, MaxLatencyMs);
             }
             if (savedProfileLatency.HasValue)
             {
-                return Math.Max(0, savedProfileLatency.Value + NudgeOffsetMs + MeasuredAdjustMs);
+                return Math.Clamp(savedProfileLatency.Value + NudgeOffsetMs + MeasuredAdjustMs, 0, MaxLatencyMs);
             }
-            return Math.Max(0, NudgeOffsetMs + MeasuredAdjustMs);
+            return Math.Clamp(NudgeOffsetMs + MeasuredAdjustMs, 0, MaxLatencyMs);
         }
 
         double avgRaw = RecordedRawTaps.Average();
         double result = compensateHumanReaction
-            ? Math.Max(0, avgRaw - HumanReactionCompensationMs)
+            ? (avgRaw - HumanReactionCompensationMs)
             : avgRaw;
 
         result += NudgeOffsetMs + MeasuredAdjustMs;
-        return Math.Max(0, (int)(Math.Round(result / 5.0) * 5));
+        int rounded = (int)(Math.Round(result / 5.0, MidpointRounding.AwayFromZero) * 5);
+        return Math.Clamp(rounded, 0, MaxLatencyMs);
     }
 }

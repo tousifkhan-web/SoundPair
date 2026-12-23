@@ -5,7 +5,8 @@
   "description": "Auto-synchronizes video playback with SoundPair audio delay on YouTube, Netflix, Prime Video, and any HTML5 player.",
   "permissions": [
     "storage",
-    "activeTab"
+    "activeTab",
+    "alarms"
   ],
   "host_permissions": [
     "http://127.0.0.1/*",

@@ -8,17 +8,55 @@ namespace SoundPair;
 
 public partial class App : Application
 {
-    internal static event Action? WakeupRequested;
+    private static event Action? s_wakeupRequested;
+    private static int s_pendingWakeup;
+    private static long s_lastUiErrorLogTs;
+    private static string? s_lastUiErrorType;
+    private static int s_suppressedUiErrors;
+
+    internal static event Action? WakeupRequested
+    {
+        add
+        {
+            s_wakeupRequested += value;
+            if (value != null && System.Threading.Interlocked.Exchange(ref s_pendingWakeup, 0) == 1)
+            {
+                try
+                {
+                    Dispatcher.UIThread.Post(() =>
+                    {
+                        try { value.Invoke(); } catch (Exception ex) { AppLogger.LogError("WakeupRequested", ex); }
+                    });
+                }
+                catch { }
+            }
+        }
+        remove => s_wakeupRequested -= value;
+    }
 
     internal static void RaiseWakeup()
     {
         try
         {
+            var handler = s_wakeupRequested;
+            if (handler == null)
+            {
+                System.Threading.Interlocked.Exchange(ref s_pendingWakeup, 1);
+                return;
+            }
             Dispatcher.UIThread.Post(() =>
             {
                 try
                 {
-                    WakeupRequested?.Invoke();
+                    var current = s_wakeupRequested;
+                    if (current == null)
+                    {
+                        System.Threading.Interlocked.Exchange(ref s_pendingWakeup, 1);
+                    }
+                    else
+                    {
+                        current.Invoke();
+                    }
                 }
                 catch (Exception ex)
                 {
@@ -50,7 +88,27 @@ public partial class App : Application
         {
             Dispatcher.UIThread.UnhandledException += (s, e) =>
             {
-                AppLogger.LogError("UI THREAD UNHANDLED EXCEPTION (Recovered)", e.Exception);
+                long now = System.Diagnostics.Stopwatch.GetTimestamp();
+                string errType = e.Exception?.GetType().FullName ?? "Unknown";
+                long elapsedMs = s_lastUiErrorLogTs > 0
+                    ? (now - s_lastUiErrorLogTs) * 1000L / System.Diagnostics.Stopwatch.Frequency
+                    : long.MaxValue;
+
+                if (elapsedMs >= 1000 || !string.Equals(errType, s_lastUiErrorType, StringComparison.Ordinal))
+                {
+                    if (s_suppressedUiErrors > 0)
+                    {
+                        AppLogger.Log($"[Warning] Suppressed {s_suppressedUiErrors} repeated UI thread exceptions.");
+                        s_suppressedUiErrors = 0;
+                    }
+                    s_lastUiErrorLogTs = now;
+                    s_lastUiErrorType = errType;
+                    AppLogger.LogError("UI THREAD UNHANDLED EXCEPTION (Recovered)", e.Exception);
+                }
+                else
+                {
+                    s_suppressedUiErrors++;
+                }
                 e.Handled = true;
             };
 
